@@ -217,7 +217,7 @@ dval = xgb.DMatrix(X_val, label=y_val_log)
 params = {
     'objective': 'reg:absoluteerror',  # 直接优化MAE
     'max_depth': 6,                    # 适中的深度
-    'learning_rate': 0.05,             # 较小的学习率，更稳定
+    'learning_rate': 0.06,             # 最优学习率（通过调优得到，MAE最小）
     'subsample': 0.9,                  # 增加采样比例
     'colsample_bytree': 0.9,           # 增加特征采样比例
     'colsample_bylevel': 0.9,          # 每层特征采样
