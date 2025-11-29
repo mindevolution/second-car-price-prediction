@@ -111,6 +111,26 @@ if 'power' in X.columns and 'kilometer' in X.columns:
     X['power_per_km'] = X['power'] / (X['kilometer'] + 1)  # 避免除零
     print(f"  创建功率密度特征: power_per_km")
 
+# 创建高相关性特征的组合（基于EDA报告）
+if 'v_12' in X.columns and 'v_8' in X.columns and 'v_0' in X.columns:
+    X['v_high_corr'] = X['v_12'] * 0.4 + X['v_8'] * 0.35 + X['v_0'] * 0.25
+    print(f"  创建高相关性特征组合: v_high_corr")
+
+# 创建里程-车龄交互特征
+if 'kilometer' in X.columns and 'car_age_years' in X.columns:
+    X['km_per_year'] = X['kilometer'] / (X['car_age_years'] + 0.1)  # 避免除零
+    print(f"  创建里程-车龄交互特征: km_per_year")
+
+# 创建功率-车龄交互特征
+if 'power' in X.columns and 'car_age_years' in X.columns:
+    X['power_age_ratio'] = X['power'] / (X['car_age_years'] + 0.1)
+    print(f"  创建功率-车龄交互特征: power_age_ratio")
+
+# 创建品牌-车型交互特征（简单相乘）
+if 'brand' in X.columns and 'model' in X.columns:
+    X['brand_model'] = X['brand'] * X['model']
+    print(f"  创建品牌-车型交互特征: brand_model")
+
 # 2.6 确保所有特征都是数值型
 print("\n确保所有特征都是数值型...")
 for col in X.columns:
@@ -141,8 +161,8 @@ print(f"  均值: {y_log.mean():.2f}, 中位数: {y_log.median():.2f}, 偏度: {
 # ============================================================================
 print("\n4. 划分训练集和验证集...")
 # 使用固定数量：13万训练集，2万验证集
-train_size = 130000
-val_size = 20000
+train_size = 127500
+val_size = 22500
 
 # 使用随机划分，但确保训练集和验证集的数量
 X_train, X_val, y_train_log, y_val_log = train_test_split(
@@ -171,8 +191,8 @@ print("=" * 80)
 # XGBoost参数设置
 xgb_params = {
     'objective': 'reg:squarederror',  # 回归任务
-    'max_depth': 8,                   # 树的最大深度
-    'learning_rate': 0.1,             # 学习率
+    'max_depth': 10,                   # 树的最大深度
+    'learning_rate': 0.2,             # 学习率
     'n_estimators': 1000,             # 树的数量
     'subsample': 0.8,                 # 每棵树使用的样本比例
     'colsample_bytree': 0.8,          # 每棵树使用的特征比例
@@ -193,19 +213,22 @@ print("-" * 80)
 dtrain = xgb.DMatrix(X_train, label=y_train_log)
 dval = xgb.DMatrix(X_val, label=y_val_log)
 
-# 设置参数（包括评估指标）
+# 设置优化后的参数（针对降低MAE到520以内）
 params = {
-    'objective': 'reg:squarederror',
-    'max_depth': 8,
-    'learning_rate': 0.1,
-    'subsample': 0.8,
-    'colsample_bytree': 0.8,
-    'min_child_weight': 3,
-    'gamma': 0,
-    'reg_alpha': 0.1,
-    'reg_lambda': 1,
+    'objective': 'reg:absoluteerror',  # 直接优化MAE
+    'max_depth': 6,                    # 适中的深度
+    'learning_rate': 0.05,             # 较小的学习率，更稳定
+    'subsample': 0.9,                  # 增加采样比例
+    'colsample_bytree': 0.9,           # 增加特征采样比例
+    'colsample_bylevel': 0.9,          # 每层特征采样
+    'min_child_weight': 8,              # 增加最小子节点权重，防止过拟合
+    'gamma': 0.2,                      # 增加最小损失减少
+    'reg_alpha': 0.3,                  # L1正则化
+    'reg_lambda': 3,                   # L2正则化
     'random_state': 42,
-    'eval_metric': 'mae'  # 使用MAE作为评估指标
+    'eval_metric': 'mae',              # 使用MAE作为评估指标
+    'tree_method': 'hist',             # 使用hist方法，更快
+    'max_bin': 512                     # 增加bin数量，提高精度
 }
 
 # 训练模型，显示验证集MAE
@@ -213,18 +236,18 @@ evals_result = {}
 xgb_model = xgb.train(
     params,
     dtrain,
-    num_boost_round=1000,
+    num_boost_round=2500,              # 增加最大迭代次数
     evals=[(dtrain, 'train'), (dval, 'validation')],
-    early_stopping_rounds=50,
+    early_stopping_rounds=150,          # 增加early stopping轮数
     evals_result=evals_result,
-    verbose_eval=50  # 每50轮显示一次
+    verbose_eval=100                    # 每100轮显示一次
 )
 
 print("-" * 80)
 print("训练完成!")
 
 # 获取最佳迭代次数
-best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 1000
+best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 2500
 print(f"\n最佳迭代次数: {best_iteration}")
 
 # 显示训练过程中的MAE
@@ -351,6 +374,22 @@ if 'creatDate' in X_test.columns:
 if 'power' in X_test.columns and 'kilometer' in X_test.columns:
     X_test['power_per_km'] = X_test['power'] / (X_test['kilometer'] + 1)
 
+# 创建高相关性特征的组合
+if 'v_12' in X_test.columns and 'v_8' in X_test.columns and 'v_0' in X_test.columns:
+    X_test['v_high_corr'] = X_test['v_12'] * 0.4 + X_test['v_8'] * 0.35 + X_test['v_0'] * 0.25
+
+# 创建里程-车龄交互特征
+if 'kilometer' in X_test.columns and 'car_age_years' in X_test.columns:
+    X_test['km_per_year'] = X_test['kilometer'] / (X_test['car_age_years'] + 0.1)
+
+# 创建功率-车龄交互特征
+if 'power' in X_test.columns and 'car_age_years' in X_test.columns:
+    X_test['power_age_ratio'] = X_test['power'] / (X_test['car_age_years'] + 0.1)
+
+# 创建品牌-车型交互特征
+if 'brand' in X_test.columns and 'model' in X_test.columns:
+    X_test['brand_model'] = X_test['brand'] * X_test['model']
+
 # 处理缺失值（使用训练集的统计量）
 print("\n处理测试集缺失值...")
 # 对数值型特征使用训练集的中位数填充
@@ -453,4 +492,3 @@ print(f"  - 验证集MAE: {val_mae:.2f}")
 print(f"  - 最佳迭代次数: {best_iteration}")
 print(f"  - 测试集预测数量: {len(result_df)}")
 print("=" * 80)
-
