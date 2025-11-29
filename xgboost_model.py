@@ -1,0 +1,456 @@
+import pandas as pd
+import numpy as np
+import xgboost as xgb
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+import warnings
+warnings.filterwarnings('ignore')
+
+print("=" * 80)
+print("XGBoost 价格预测模型（带验证集）")
+print("=" * 80)
+
+# ============================================================================
+# 1. 读取数据
+# ============================================================================
+print("\n1. 读取训练数据...")
+train_file = 'data/used_car_train_20200313.csv'
+train_df = pd.read_csv(train_file, sep=' ')
+
+print(f"数据形状: {train_df.shape}")
+print(f"数据列数: {len(train_df.columns)}")
+
+# 保存SaleID用于输出
+sale_ids = train_df['SaleID'].copy()
+
+# ============================================================================
+# 2. 数据预处理
+# ============================================================================
+print("\n2. 数据预处理...")
+
+# 2.1 去掉SaleID特征（但保留用于输出）
+X = train_df.drop(['SaleID', 'price'], axis=1)
+y = train_df['price'].copy()
+
+print(f"特征数量: {X.shape[1]}")
+print(f"样本数量: {X.shape[0]}")
+
+# 2.2 处理特殊值 "-" 在 notRepairedDamage 字段
+if 'notRepairedDamage' in X.columns:
+    # 将 "-" 替换为 NaN
+    X['notRepairedDamage'] = X['notRepairedDamage'].replace('-', np.nan)
+    # 转换为数值型
+    X['notRepairedDamage'] = pd.to_numeric(X['notRepairedDamage'], errors='coerce')
+
+# 2.3 处理缺失值
+print("\n处理缺失值...")
+missing_before = X.isnull().sum().sum()
+print(f"缺失值总数: {missing_before}")
+
+# 对数值型特征使用中位数填充
+numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+for col in numeric_cols:
+    if X[col].isnull().sum() > 0:
+        median_val = X[col].median()
+        X[col].fillna(median_val, inplace=True)
+        print(f"  {col}: 使用中位数 {median_val:.2f} 填充")
+
+# 对分类特征使用众数填充
+categorical_cols = ['bodyType', 'fuelType', 'gearbox']
+for col in categorical_cols:
+    if col in X.columns and X[col].isnull().sum() > 0:
+        mode_val = X[col].mode()[0] if len(X[col].mode()) > 0 else 0
+        X[col].fillna(mode_val, inplace=True)
+        print(f"  {col}: 使用众数 {mode_val} 填充")
+
+missing_after = X.isnull().sum().sum()
+print(f"处理后缺失值总数: {missing_after}")
+
+# 2.4 处理异常值
+print("\n处理异常值...")
+# 处理power的负值
+if 'power' in X.columns:
+    negative_power = (X['power'] < 0).sum()
+    if negative_power > 0:
+        print(f"  power负值数量: {negative_power}, 使用0替换")
+        X['power'] = X['power'].clip(lower=0)
+
+# 处理kilometer的异常值（使用分位数截断）
+if 'kilometer' in X.columns:
+    q1 = X['kilometer'].quantile(0.01)
+    q99 = X['kilometer'].quantile(0.99)
+    outliers = ((X['kilometer'] < q1) | (X['kilometer'] > q99)).sum()
+    if outliers > 0:
+        print(f"  kilometer异常值数量: {outliers}, 使用分位数截断")
+        X['kilometer'] = X['kilometer'].clip(lower=q1, upper=q99)
+
+# 2.5 特征工程
+print("\n特征工程...")
+# 创建车龄特征（从注册日期到2016年3月，假设数据是2016年的）
+if 'regDate' in X.columns:
+    # 将regDate转换为日期格式
+    X['regDate_parsed'] = pd.to_datetime(X['regDate'].astype(str), format='%Y%m%d', errors='coerce')
+    # 假设当前日期是2016年3月（根据creatDate推断）
+    reference_date = pd.Timestamp('2016-03-01')
+    X['car_age_days'] = (reference_date - X['regDate_parsed']).dt.days
+    X['car_age_years'] = X['car_age_days'] / 365.25
+    # 删除临时列
+    X.drop('regDate_parsed', axis=1, inplace=True)
+    print(f"  创建车龄特征: car_age_years")
+
+# 创建广告创建时间特征
+if 'creatDate' in X.columns:
+    X['creatDate_parsed'] = pd.to_datetime(X['creatDate'].astype(str), format='%Y%m%d', errors='coerce')
+    X['creat_year'] = X['creatDate_parsed'].dt.year
+    X['creat_month'] = X['creatDate_parsed'].dt.month
+    X.drop('creatDate_parsed', axis=1, inplace=True)
+    print(f"  创建时间特征: creat_year, creat_month")
+
+# 创建功率密度特征（功率/里程）
+if 'power' in X.columns and 'kilometer' in X.columns:
+    X['power_per_km'] = X['power'] / (X['kilometer'] + 1)  # 避免除零
+    print(f"  创建功率密度特征: power_per_km")
+
+# 2.6 确保所有特征都是数值型
+print("\n确保所有特征都是数值型...")
+for col in X.columns:
+    if X[col].dtype == 'object':
+        # 如果是对象类型，尝试转换为数值
+        X[col] = pd.to_numeric(X[col], errors='coerce')
+        # 如果还有缺失值，用0填充
+        X[col].fillna(0, inplace=True)
+
+# 最终检查
+print(f"最终特征数量: {X.shape[1]}")
+print(f"最终特征数据类型:\n{X.dtypes.value_counts()}")
+
+# ============================================================================
+# 3. 目标变量变换（根据EDA建议使用log1p处理右偏分布）
+# ============================================================================
+print("\n3. 目标变量变换...")
+print(f"原始价格统计:")
+print(f"  均值: {y.mean():.2f}, 中位数: {y.median():.2f}, 偏度: {y.skew():.4f}")
+
+# 使用log1p变换处理右偏分布
+y_log = np.log1p(y)
+print(f"对数变换后统计:")
+print(f"  均值: {y_log.mean():.2f}, 中位数: {y_log.median():.2f}, 偏度: {y_log.skew():.4f}")
+
+# ============================================================================
+# 4. 划分训练集和验证集
+# ============================================================================
+print("\n4. 划分训练集和验证集...")
+# 使用固定数量：13万训练集，2万验证集
+train_size = 130000
+val_size = 20000
+
+# 使用随机划分，但确保训练集和验证集的数量
+X_train, X_val, y_train_log, y_val_log = train_test_split(
+    X, y_log, 
+    train_size=train_size,
+    test_size=val_size,
+    random_state=42,
+    shuffle=True
+)
+
+# 保存原始价格用于评估
+y_train_orig = np.expm1(y_train_log)
+y_val_orig = np.expm1(y_val_log)
+
+print(f"训练集大小: {X_train.shape[0]}")
+print(f"验证集大小: {X_val.shape[0]}")
+print(f"训练集/验证集比例: {X_train.shape[0]/X_val.shape[0]:.2f}:1")
+print(f"总数据量: {X_train.shape[0] + X_val.shape[0]}")
+
+# ============================================================================
+# 5. 训练XGBoost模型（带验证集监控）
+# ============================================================================
+print("\n5. 训练XGBoost模型...")
+print("=" * 80)
+
+# XGBoost参数设置
+xgb_params = {
+    'objective': 'reg:squarederror',  # 回归任务
+    'max_depth': 8,                   # 树的最大深度
+    'learning_rate': 0.1,             # 学习率
+    'n_estimators': 1000,             # 树的数量
+    'subsample': 0.8,                 # 每棵树使用的样本比例
+    'colsample_bytree': 0.8,          # 每棵树使用的特征比例
+    'min_child_weight': 3,             # 叶子节点最小权重
+    'gamma': 0,                        # 最小损失减少
+    'reg_alpha': 0.1,                 # L1正则化
+    'reg_lambda': 1,                  # L2正则化
+    'random_state': 42,
+    'n_jobs': -1,                     # 使用所有CPU核心
+    'verbosity': 1                    # 显示训练过程
+}
+
+# 使用XGBoost的DMatrix格式（更适合显示评估指标）
+print("开始训练（显示验证集MAE）...")
+print("-" * 80)
+
+# 创建DMatrix（使用对数变换后的目标变量）
+dtrain = xgb.DMatrix(X_train, label=y_train_log)
+dval = xgb.DMatrix(X_val, label=y_val_log)
+
+# 设置参数（包括评估指标）
+params = {
+    'objective': 'reg:squarederror',
+    'max_depth': 8,
+    'learning_rate': 0.1,
+    'subsample': 0.8,
+    'colsample_bytree': 0.8,
+    'min_child_weight': 3,
+    'gamma': 0,
+    'reg_alpha': 0.1,
+    'reg_lambda': 1,
+    'random_state': 42,
+    'eval_metric': 'mae'  # 使用MAE作为评估指标
+}
+
+# 训练模型，显示验证集MAE
+evals_result = {}
+xgb_model = xgb.train(
+    params,
+    dtrain,
+    num_boost_round=1000,
+    evals=[(dtrain, 'train'), (dval, 'validation')],
+    early_stopping_rounds=50,
+    evals_result=evals_result,
+    verbose_eval=50  # 每50轮显示一次
+)
+
+print("-" * 80)
+print("训练完成!")
+
+# 获取最佳迭代次数
+best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 1000
+print(f"\n最佳迭代次数: {best_iteration}")
+
+# 显示训练过程中的MAE
+if evals_result:
+    print("\n训练过程MAE记录（最后10次）:")
+    val_maes = evals_result.get('validation', {}).get('mae', [])
+    train_maes = evals_result.get('train', {}).get('mae', [])
+    if val_maes:
+        print("  验证集MAE:")
+        for i in range(max(0, len(val_maes)-10), len(val_maes)):
+            print(f"    Iteration {i*50}: {val_maes[i]:.2f}")
+
+# ============================================================================
+# 6. 模型评估
+# ============================================================================
+print("\n6. 模型评估...")
+print("=" * 80)
+
+# 6.1 训练集评估（需要将预测值转换回原始尺度）
+print("\n训练集评估:")
+y_train_pred_log = xgb_model.predict(dtrain)
+y_train_pred = np.expm1(y_train_pred_log)  # 转换回原始尺度
+train_mae = mean_absolute_error(y_train_orig, y_train_pred)
+train_rmse = np.sqrt(mean_squared_error(y_train_orig, y_train_pred))
+train_r2 = r2_score(y_train_orig, y_train_pred)
+
+print(f"  平均绝对误差 (MAE): {train_mae:.2f}")
+print(f"  均方根误差 (RMSE): {train_rmse:.2f}")
+print(f"  决定系数 (R²): {train_r2:.4f}")
+
+# 6.2 验证集评估（需要将预测值转换回原始尺度）
+print("\n验证集评估:")
+y_val_pred_log = xgb_model.predict(dval)
+y_val_pred = np.expm1(y_val_pred_log)  # 转换回原始尺度
+val_mae = mean_absolute_error(y_val_orig, y_val_pred)
+val_rmse = np.sqrt(mean_squared_error(y_val_orig, y_val_pred))
+val_r2 = r2_score(y_val_orig, y_val_pred)
+
+print(f"  平均绝对误差 (MAE): {val_mae:.2f}")
+print(f"  均方根误差 (RMSE): {val_rmse:.2f}")
+print(f"  决定系数 (R²): {val_r2:.4f}")
+
+# 5.3 预测统计
+print("\n预测价格统计（验证集）:")
+print(f"  最小值: {y_val_pred.min():.2f}")
+print(f"  最大值: {y_val_pred.max():.2f}")
+print(f"  均值: {y_val_pred.mean():.2f}")
+print(f"  中位数: {np.median(y_val_pred):.2f}")
+
+print("\n真实价格统计（验证集）:")
+print(f"  最小值: {y_val_orig.min():.2f}")
+print(f"  最大值: {y_val_orig.max():.2f}")
+print(f"  均值: {y_val_orig.mean():.2f}")
+print(f"  中位数: {np.median(y_val_orig):.2f}")
+
+# ============================================================================
+# 7. 特征重要性
+# ============================================================================
+print("\n7. 特征重要性 (Top 15):")
+print("=" * 80)
+# 获取特征重要性
+importance_dict = xgb_model.get_score(importance_type='weight')
+# XGBoost使用f0, f1, f2...作为特征名
+all_features = X.columns.tolist()
+feature_importance = pd.DataFrame({
+    'feature': all_features,
+    'importance': [importance_dict.get(f'f{i}', 0) for i in range(len(all_features))]
+}).sort_values('importance', ascending=False)
+
+print(feature_importance.head(15).to_string(index=False))
+
+# ============================================================================
+# 8. 读取测试数据并进行预测
+# ============================================================================
+print("\n8. 读取测试数据并进行预测...")
+print("=" * 80)
+
+# 读取测试数据
+test_file = 'data/used_car_testB_20200421.csv'
+print(f"\n读取测试数据: {test_file}")
+test_df = pd.read_csv(test_file, sep=' ')
+
+print(f"测试数据形状: {test_df.shape}")
+print(f"测试数据列数: {len(test_df.columns)}")
+
+# 保存测试集的SaleID用于输出
+test_sale_ids = test_df['SaleID'].copy()
+
+# 测试数据预处理（与训练数据相同的处理流程）
+print("\n测试数据预处理...")
+X_test = test_df.drop(['SaleID'], axis=1)  # 去掉SaleID
+
+print(f"测试集特征数量: {X_test.shape[1]}")
+print(f"测试集样本数量: {X_test.shape[0]}")
+
+# 处理特殊值 "-" 在 notRepairedDamage 字段
+if 'notRepairedDamage' in X_test.columns:
+    X_test['notRepairedDamage'] = X_test['notRepairedDamage'].replace('-', np.nan)
+    X_test['notRepairedDamage'] = pd.to_numeric(X_test['notRepairedDamage'], errors='coerce')
+
+# 处理异常值（与训练集相同的处理）
+if 'power' in X_test.columns:
+    X_test['power'] = X_test['power'].clip(lower=0)
+if 'kilometer' in X_test.columns:
+    # 使用训练集的分位数
+    q1 = X['kilometer'].quantile(0.01)
+    q99 = X['kilometer'].quantile(0.99)
+    X_test['kilometer'] = X_test['kilometer'].clip(lower=q1, upper=q99)
+
+# 特征工程（与训练集相同的特征工程）
+if 'regDate' in X_test.columns:
+    X_test['regDate_parsed'] = pd.to_datetime(X_test['regDate'].astype(str), format='%Y%m%d', errors='coerce')
+    reference_date = pd.Timestamp('2016-03-01')
+    X_test['car_age_days'] = (reference_date - X_test['regDate_parsed']).dt.days
+    X_test['car_age_years'] = X_test['car_age_days'] / 365.25
+    X_test.drop('regDate_parsed', axis=1, inplace=True)
+
+if 'creatDate' in X_test.columns:
+    X_test['creatDate_parsed'] = pd.to_datetime(X_test['creatDate'].astype(str), format='%Y%m%d', errors='coerce')
+    X_test['creat_year'] = X_test['creatDate_parsed'].dt.year
+    X_test['creat_month'] = X_test['creatDate_parsed'].dt.month
+    X_test.drop('creatDate_parsed', axis=1, inplace=True)
+
+if 'power' in X_test.columns and 'kilometer' in X_test.columns:
+    X_test['power_per_km'] = X_test['power'] / (X_test['kilometer'] + 1)
+
+# 处理缺失值（使用训练集的统计量）
+print("\n处理测试集缺失值...")
+# 对数值型特征使用训练集的中位数填充
+for col in numeric_cols:
+    if col in X_test.columns and X_test[col].isnull().sum() > 0:
+        median_val = X[col].median()
+        X_test[col].fillna(median_val, inplace=True)
+        print(f"  {col}: 使用训练集中位数 {median_val:.2f} 填充")
+
+# 对分类特征使用训练集的众数填充
+for col in categorical_cols:
+    if col in X_test.columns and X_test[col].isnull().sum() > 0:
+        mode_val = X[col].mode()[0] if len(X[col].mode()) > 0 else 0
+        X_test[col].fillna(mode_val, inplace=True)
+        print(f"  {col}: 使用训练集众数 {mode_val} 填充")
+
+# 确保所有特征都是数值型
+for col in X_test.columns:
+    if X_test[col].dtype == 'object':
+        X_test[col] = pd.to_numeric(X_test[col], errors='coerce')
+        X_test[col].fillna(0, inplace=True)
+
+# 确保测试集特征顺序与训练集一致
+X_test = X_test[X.columns]
+
+print(f"测试集缺失值总数: {X_test.isnull().sum().sum()}")
+
+# ============================================================================
+# 9. 使用全部训练数据重新训练最终模型
+# ============================================================================
+print("\n9. 使用全部训练数据重新训练最终模型...")
+print("=" * 80)
+
+# 使用全部训练数据重新训练（用于测试集预测）
+print("\n使用全部数据重新训练最终模型...")
+dtrain_full = xgb.DMatrix(X, label=y_log)
+xgb_final = xgb.train(
+    params,
+    dtrain_full,
+    num_boost_round=best_iteration,
+    verbose_eval=100
+)
+
+# ============================================================================
+# 10. 对测试集进行预测
+# ============================================================================
+print("\n10. 对测试集进行预测...")
+print("=" * 80)
+
+# 创建测试集DMatrix
+dtest = xgb.DMatrix(X_test)
+
+# 进行预测（预测结果是对数尺度）
+print("生成预测...")
+y_test_pred_log = xgb_final.predict(dtest)
+
+# 转换回原始尺度
+y_test_pred = np.expm1(y_test_pred_log)
+
+# 确保预测值非负
+y_test_pred = np.maximum(y_test_pred, 0)
+
+print(f"\n预测价格统计:")
+print(f"  最小值: {y_test_pred.min():.2f}")
+print(f"  最大值: {y_test_pred.max():.2f}")
+print(f"  均值: {y_test_pred.mean():.2f}")
+print(f"  中位数: {np.median(y_test_pred):.2f}")
+
+# ============================================================================
+# 11. 生成预测结果并保存
+# ============================================================================
+print("\n11. 保存预测结果...")
+print("=" * 80)
+
+# 创建结果DataFrame
+result_df = pd.DataFrame({
+    'SaleID': test_sale_ids,
+    'price': y_test_pred
+})
+
+# 将价格四舍五入为整数
+result_df['price'] = result_df['price'].round().astype(int)
+
+# 保存到CSV文件
+output_file = 'xgboost_predictions.csv'
+result_df.to_csv(output_file, index=False, sep=',')
+print(f"预测结果已保存到: {output_file}")
+print(f"结果形状: {result_df.shape}")
+print(f"\n前10行结果:")
+print(result_df.head(10))
+print(f"\n最后5行结果:")
+print(result_df.tail(5))
+
+print("\n" + "=" * 80)
+print("完成!")
+print("=" * 80)
+print(f"\n模型总结:")
+print(f"  - 训练集MAE: {train_mae:.2f}")
+print(f"  - 验证集MAE: {val_mae:.2f}")
+print(f"  - 最佳迭代次数: {best_iteration}")
+print(f"  - 测试集预测数量: {len(result_df)}")
+print("=" * 80)
+

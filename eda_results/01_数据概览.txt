@@ -1,0 +1,54 @@
+数据概览
+================================================================================
+数据形状: (150000, 31)
+数据列数: 31
+
+数据列名:
+['SaleID', 'name', 'regDate', 'model', 'brand', 'bodyType', 'fuelType', 'gearbox', 'power', 'kilometer', 'notRepairedDamage', 'regionCode', 'seller', 'offerType', 'creatDate', 'price', 'v_0', 'v_1', 'v_2', 'v_3', 'v_4', 'v_5', 'v_6', 'v_7', 'v_8', 'v_9', 'v_10', 'v_11', 'v_12', 'v_13', 'v_14']
+
+数据类型:
+SaleID                 int64
+name                   int64
+regDate                int64
+model                float64
+brand                  int64
+bodyType             float64
+fuelType             float64
+gearbox              float64
+power                  int64
+kilometer            float64
+notRepairedDamage     object
+regionCode             int64
+seller                 int64
+offerType              int64
+creatDate              int64
+price                  int64
+v_0                  float64
+v_1                  float64
+v_2                  float64
+v_3                  float64
+v_4                  float64
+v_5                  float64
+v_6                  float64
+v_7                  float64
+v_8                  float64
+v_9                  float64
+v_10                 float64
+v_11                 float64
+v_12                 float64
+v_13                 float64
+v_14                 float64
+dtype: object
+
+描述性统计:
+              SaleID           name  ...           v_13           v_14
+count  150000.000000  150000.000000  ...  150000.000000  150000.000000
+mean    74999.500000   68349.172873  ...       0.000313      -0.000688
+std     43301.414527   61103.875095  ...       1.288988       1.038685
+min         0.000000       0.000000  ...      -4.153899      -6.546556
+25%     37499.750000   11156.000000  ...      -1.057789      -0.437034
+50%     74999.500000   51638.000000  ...      -0.036245       0.141246
+75%    112499.250000  118841.250000  ...       0.942813       0.680378
+max    149999.000000  196812.000000  ...      11.147669       8.658418
+
+[8 rows x 30 columns]
