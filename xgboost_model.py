@@ -271,13 +271,13 @@ params = {
     'objective': 'reg:absoluteerror',  # 直接优化MAE
     'max_depth': 6,                    # 适中的深度
     'learning_rate': 0.06,             # 最优学习率（通过调优得到，MAE最小）
-    'subsample': 0.9,                  # 增加采样比例
+    'subsample': 0.7,                  # 增加采样比例
     'colsample_bytree': 0.9,           # 增加特征采样比例
     'colsample_bylevel': 0.9,          # 每层特征采样
-    'min_child_weight': 8,              # 增加最小子节点权重，防止过拟合
-    'gamma': 0.2,                      # 增加最小损失减少
-    'reg_alpha': 0.3,                  # L1正则化
-    'reg_lambda': 3,                   # L2正则化
+    'min_child_weight': 10,              # 增加最小子节点权重，防止过拟合
+    'gamma': 0.3,                      # 增加最小损失减少
+    'reg_alpha': 0.5,                  # L1正则化
+    'reg_lambda': 5,                   # L2正则化
     'random_state': 42,
     'eval_metric': 'mae',              # 使用MAE作为评估指标
     'tree_method': 'hist',             # 使用hist方法，更快
@@ -291,7 +291,7 @@ xgb_model = xgb.train(
     dtrain,
     num_boost_round=2500,              # 增加最大迭代次数
     evals=[(dtrain, 'train'), (dval, 'validation')],
-    early_stopping_rounds=150,          # 增加early stopping轮数
+    early_stopping_rounds=200,          # 增加early stopping轮数
     evals_result=evals_result,
     verbose_eval=100                    # 每100轮显示一次
 )
