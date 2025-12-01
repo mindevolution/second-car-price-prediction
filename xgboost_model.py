@@ -42,29 +42,82 @@ if 'notRepairedDamage' in X.columns:
     # 转换为数值型
     X['notRepairedDamage'] = pd.to_numeric(X['notRepairedDamage'], errors='coerce')
 
-# 2.3 处理缺失值
-print("\n处理缺失值...")
+# 2.3 处理缺失值（改进版）
+print("\n处理缺失值（改进版）...")
 missing_before = X.isnull().sum().sum()
 print(f"缺失值总数: {missing_before}")
 
-# 对数值型特征使用中位数填充
+# 分析缺失值模式
+missing_stats = X.isnull().sum()
+missing_cols = missing_stats[missing_stats > 0].index.tolist()
+if missing_cols:
+    print(f"\n缺失值分析:")
+    for col in missing_cols:
+        missing_pct = (X[col].isnull().sum() / len(X)) * 100
+        print(f"  {col}: {X[col].isnull().sum()} ({missing_pct:.2f}%)")
+
+# 策略1: 创建缺失值指示特征（XGBoost可以利用这些信息）
+print("\n创建缺失值指示特征...")
+for col in missing_cols:
+    indicator_name = f'{col}_is_missing'
+    X[indicator_name] = X[col].isnull().astype(int)
+    print(f"  创建: {indicator_name}")
+
+# 策略2: 对数值型特征使用更智能的填充
 numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+# 移除刚创建的指示特征
+numeric_cols = [col for col in numeric_cols if not col.endswith('_is_missing')]
+
+print("\n填充数值型特征...")
 for col in numeric_cols:
     if X[col].isnull().sum() > 0:
-        median_val = X[col].median()
-        X[col].fillna(median_val, inplace=True)
-        print(f"  {col}: 使用中位数 {median_val:.2f} 填充")
+        # 对于缺失率高的特征，使用中位数（更稳健）
+        # 对于缺失率低的特征，使用均值（更精确）
+        missing_pct = (X[col].isnull().sum() / len(X)) * 100
+        
+        if missing_pct > 10:  # 缺失率>10%，使用中位数
+            fill_val = X[col].median()
+            fill_method = "中位数"
+        else:  # 缺失率<=10%，使用均值
+            fill_val = X[col].mean()
+            fill_method = "均值"
+        
+        X[col].fillna(fill_val, inplace=True)
+        print(f"  {col}: 使用{fill_method} {fill_val:.2f} 填充 (缺失率: {missing_pct:.2f}%)")
 
-# 对分类特征使用众数填充
-categorical_cols = ['bodyType', 'fuelType', 'gearbox']
+# 策略3: 对分类特征使用特殊值填充（而不是众数，保留缺失信息）
+categorical_cols = ['bodyType', 'fuelType', 'gearbox', 'notRepairedDamage']
+print("\n填充分类特征...")
 for col in categorical_cols:
     if col in X.columns and X[col].isnull().sum() > 0:
-        mode_val = X[col].mode()[0] if len(X[col].mode()) > 0 else 0
-        X[col].fillna(mode_val, inplace=True)
-        print(f"  {col}: 使用众数 {mode_val} 填充")
+        # 对于分类特征，使用-1作为缺失值标记（而不是众数）
+        # 这样模型可以学习到"缺失"这个信息
+        X[col].fillna(-1, inplace=True)
+        missing_count = X[col].isnull().sum()  # 应该为0
+        print(f"  {col}: 使用特殊值 -1 填充 (保留缺失信息)")
+
+# 策略4: 对于有相关性的特征，使用相关特征的值填充
+# 例如：如果power缺失，可以用brand和model的平均power填充
+if 'power' in X.columns and X['power'].isnull().sum() > 0:
+    power_missing = X['power'].isnull()
+    if power_missing.sum() > 0 and 'brand' in X.columns and 'model' in X.columns:
+        # 使用brand和model组合的平均power填充
+        brand_model_power = X.groupby(['brand', 'model'])['power'].transform('mean')
+        X.loc[power_missing, 'power'] = brand_model_power[power_missing]
+        # 如果还有缺失，使用brand的平均power
+        still_missing = X['power'].isnull()
+        if still_missing.sum() > 0:
+            brand_power = X.groupby('brand')['power'].transform('mean')
+            X.loc[still_missing, 'power'] = brand_power[still_missing]
+        # 如果还有缺失，使用全局中位数
+        if X['power'].isnull().sum() > 0:
+            X['power'].fillna(X['power'].median(), inplace=True)
+        print(f"  power: 使用brand-model组合填充，剩余使用中位数")
 
 missing_after = X.isnull().sum().sum()
-print(f"处理后缺失值总数: {missing_after}")
+print(f"\n处理后缺失值总数: {missing_after}")
+if missing_after > 0:
+    print("警告: 仍有缺失值，将使用XGBoost内置缺失值处理")
 
 # 2.4 处理异常值
 print("\n处理异常值...")
@@ -390,27 +443,69 @@ if 'power' in X_test.columns and 'car_age_years' in X_test.columns:
 if 'brand' in X_test.columns and 'model' in X_test.columns:
     X_test['brand_model'] = X_test['brand'] * X_test['model']
 
-# 处理缺失值（使用训练集的统计量）
+# 处理缺失值（使用训练集的统计量，与训练集保持一致）
 print("\n处理测试集缺失值...")
-# 对数值型特征使用训练集的中位数填充
-for col in numeric_cols:
-    if col in X_test.columns and X_test[col].isnull().sum() > 0:
-        median_val = X[col].median()
-        X_test[col].fillna(median_val, inplace=True)
-        print(f"  {col}: 使用训练集中位数 {median_val:.2f} 填充")
 
-# 对分类特征使用训练集的众数填充
+# 创建缺失值指示特征（与训练集一致）
+for col in missing_cols:
+    if col in X_test.columns:
+        indicator_name = f'{col}_is_missing'
+        X_test[indicator_name] = X_test[col].isnull().astype(int)
+
+# 对数值型特征使用训练集的统计量填充
+test_numeric_cols = [col for col in numeric_cols if col in X_test.columns]
+for col in test_numeric_cols:
+    if X_test[col].isnull().sum() > 0:
+        missing_pct = (X[col].isnull().sum() / len(X)) * 100 if col in X.columns else 0
+        
+        if missing_pct > 10:  # 使用中位数
+            fill_val = X[col].median()
+            fill_method = "中位数"
+        else:  # 使用均值
+            fill_val = X[col].mean()
+            fill_method = "均值"
+        
+        X_test[col].fillna(fill_val, inplace=True)
+        print(f"  {col}: 使用训练集{fill_method} {fill_val:.2f} 填充")
+
+# 对分类特征使用特殊值-1填充（与训练集一致）
 for col in categorical_cols:
     if col in X_test.columns and X_test[col].isnull().sum() > 0:
-        mode_val = X[col].mode()[0] if len(X[col].mode()) > 0 else 0
-        X_test[col].fillna(mode_val, inplace=True)
-        print(f"  {col}: 使用训练集众数 {mode_val} 填充")
+        X_test[col].fillna(-1, inplace=True)
+        print(f"  {col}: 使用特殊值 -1 填充")
+
+# 对于power特征，使用与训练集相同的策略
+if 'power' in X_test.columns and X_test['power'].isnull().sum() > 0:
+    power_missing = X_test['power'].isnull()
+    if power_missing.sum() > 0 and 'brand' in X_test.columns and 'model' in X_test.columns:
+        # 使用训练集中brand和model组合的平均power
+        brand_model_power_map = X.groupby(['brand', 'model'])['power'].mean().to_dict()
+        for idx in X_test[power_missing].index:
+            brand = X_test.loc[idx, 'brand']
+            model = X_test.loc[idx, 'model']
+            if (brand, model) in brand_model_power_map:
+                X_test.loc[idx, 'power'] = brand_model_power_map[(brand, model)]
+            elif brand in X.groupby('brand')['power'].mean().to_dict():
+                X_test.loc[idx, 'power'] = X.groupby('brand')['power'].mean()[brand]
+            else:
+                X_test.loc[idx, 'power'] = X['power'].median()
+        # 如果还有缺失，使用全局中位数
+        if X_test['power'].isnull().sum() > 0:
+            X_test['power'].fillna(X['power'].median(), inplace=True)
+        print(f"  power: 使用训练集brand-model组合填充")
 
 # 确保所有特征都是数值型
 for col in X_test.columns:
     if X_test[col].dtype == 'object':
         X_test[col] = pd.to_numeric(X_test[col], errors='coerce')
         X_test[col].fillna(0, inplace=True)
+
+# 确保测试集包含所有训练集的特征（包括缺失值指示特征）
+# 如果测试集缺少某些特征，添加它们并填充0
+for col in X.columns:
+    if col not in X_test.columns:
+        X_test[col] = 0
+        print(f"  添加缺失特征: {col} (填充0)")
 
 # 确保测试集特征顺序与训练集一致
 X_test = X_test[X.columns]
