@@ -302,15 +302,15 @@ dval = xgb.DMatrix(X_val, label=y_val_log)
 # 4. 增加迭代次数配合低学习率
 params = {
     'objective': 'reg:absoluteerror',  # 直接优化MAE
-    'max_depth': 7,                    # 稍微增加深度（从6到7），提高模型容量
+    'max_depth': 8,                    # 稍微增加深度（从6到7），提高模型容量
     'learning_rate': 0.03,             # 降低学习率（从0.06到0.04），更精细学习
-    'subsample': 0.85,                 # 提高采样比例（从0.7到0.85），使用更多数据
+    'subsample': 0.9,                 # 提高采样比例（从0.7到0.85），使用更多数据
     'colsample_bytree': 0.9,           # 保持特征采样比例
     'colsample_bylevel': 0.9,          # 每层特征采样
-    'min_child_weight': 8,              # 降低最小权重（从10到8），允许更细粒度分割
-    'gamma': 0.2,                      # 降低gamma（从0.3到0.2），允许更多分割
-    'reg_alpha': 0.3,                  # 降低L1正则化（从0.5到0.3），减少过度约束
-    'reg_lambda': 3,                   # 降低L2正则化（从5到3），平衡正则化
+    'min_child_weight': 5,              # 降低最小权重（从10到8），允许更细粒度分割
+    'gamma': 0.1,                      # 降低gamma（从0.3到0.2），允许更多分割
+    'reg_alpha': 0.1,                  # 降低L1正则化（从0.5到0.3），减少过度约束
+    'reg_lambda': 2,                   # 降低L2正则化（从5到3），平衡正则化
     'random_state': 42,
     'eval_metric': 'mae',              # 使用MAE作为评估指标
     'tree_method': 'hist',             # 使用hist方法，更快
@@ -323,7 +323,7 @@ evals_result = {}
 xgb_model = xgb.train(
     params,
     dtrain,
-    num_boost_round=4000,              # 增加最大迭代次数（配合低学习率）
+    num_boost_round=10000,              # 增加最大迭代次数（配合低学习率）
     evals=[(dtrain, 'train'), (dval, 'validation')],
     early_stopping_rounds=250,          # 增加early stopping轮数，更耐心等待
     evals_result=evals_result,
@@ -334,7 +334,7 @@ print("-" * 80)
 print("训练完成!")
 
 # 获取最佳迭代次数
-best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 4000
+best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 5000
 print(f"\n最佳迭代次数: {best_iteration}")
 
 # 显示训练过程中的MAE
