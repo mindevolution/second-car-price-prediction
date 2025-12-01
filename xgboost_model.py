@@ -121,12 +121,14 @@ if missing_after > 0:
 
 # 2.4 处理异常值
 print("\n处理异常值...")
-# 处理power的负值
+# 处理power的负值（使用平均值替换，而不是0）
 if 'power' in X.columns:
     negative_power = (X['power'] < 0).sum()
     if negative_power > 0:
-        print(f"  power负值数量: {negative_power}, 使用0替换")
-        X['power'] = X['power'].clip(lower=0)
+        # 计算非负值的平均值
+        mean_power = X[X['power'] >= 0]['power'].mean()
+        print(f"  power负值数量: {negative_power}, 使用平均值 {mean_power:.2f} 替换")
+        X.loc[X['power'] < 0, 'power'] = mean_power
 
 # 处理kilometer的异常值（使用分位数截断）
 if 'kilometer' in X.columns:
@@ -183,6 +185,32 @@ if 'power' in X.columns and 'car_age_years' in X.columns:
 if 'brand' in X.columns and 'model' in X.columns:
     X['brand_model'] = X['brand'] * X['model']
     print(f"  创建品牌-车型交互特征: brand_model")
+
+# 额外特征工程（用于进一步降低MAE）
+# 创建功率-里程交互特征
+if 'power' in X.columns and 'kilometer' in X.columns:
+    X['power_km_interaction'] = X['power'] * X['kilometer'] / 1000
+    print(f"  创建功率-里程交互特征: power_km_interaction")
+
+# 创建车龄平方特征（非线性关系）
+if 'car_age_years' in X.columns:
+    X['car_age_years_sq'] = X['car_age_years'] ** 2
+    print(f"  创建车龄平方特征: car_age_years_sq")
+
+# 创建功率平方特征
+if 'power' in X.columns:
+    X['power_sq'] = X['power'] ** 2 / 1000
+    print(f"  创建功率平方特征: power_sq")
+
+# 创建品牌-功率交互特征
+if 'brand' in X.columns and 'power' in X.columns:
+    X['brand_power'] = X['brand'] * X['power'] / 100
+    print(f"  创建品牌-功率交互特征: brand_power")
+
+# 创建车型-功率交互特征
+if 'model' in X.columns and 'power' in X.columns:
+    X['model_power'] = X['model'] * X['power'] / 100
+    print(f"  创建车型-功率交互特征: model_power")
 
 # 2.6 确保所有特征都是数值型
 print("\n确保所有特征都是数值型...")
@@ -266,32 +294,38 @@ print("-" * 80)
 dtrain = xgb.DMatrix(X_train, label=y_train_log)
 dval = xgb.DMatrix(X_val, label=y_val_log)
 
-# 设置优化后的参数（针对降低MAE到520以内）
+# 设置优化后的参数（针对降低MAE到490以内）
+# 优化策略：
+# 1. 精细调整学习率和深度
+# 2. 优化采样比例
+# 3. 平衡正则化强度
+# 4. 增加迭代次数配合低学习率
 params = {
     'objective': 'reg:absoluteerror',  # 直接优化MAE
-    'max_depth': 6,                    # 适中的深度
-    'learning_rate': 0.06,             # 最优学习率（通过调优得到，MAE最小）
-    'subsample': 0.7,                  # 增加采样比例
-    'colsample_bytree': 0.9,           # 增加特征采样比例
+    'max_depth': 7,                    # 稍微增加深度（从6到7），提高模型容量
+    'learning_rate': 0.03,             # 降低学习率（从0.06到0.04），更精细学习
+    'subsample': 0.85,                 # 提高采样比例（从0.7到0.85），使用更多数据
+    'colsample_bytree': 0.9,           # 保持特征采样比例
     'colsample_bylevel': 0.9,          # 每层特征采样
-    'min_child_weight': 10,              # 增加最小子节点权重，防止过拟合
-    'gamma': 0.3,                      # 增加最小损失减少
-    'reg_alpha': 0.5,                  # L1正则化
-    'reg_lambda': 5,                   # L2正则化
+    'min_child_weight': 8,              # 降低最小权重（从10到8），允许更细粒度分割
+    'gamma': 0.2,                      # 降低gamma（从0.3到0.2），允许更多分割
+    'reg_alpha': 0.3,                  # 降低L1正则化（从0.5到0.3），减少过度约束
+    'reg_lambda': 3,                   # 降低L2正则化（从5到3），平衡正则化
     'random_state': 42,
     'eval_metric': 'mae',              # 使用MAE作为评估指标
     'tree_method': 'hist',             # 使用hist方法，更快
-    'max_bin': 512                     # 增加bin数量，提高精度
+    'max_bin': 512                     # 保持bin数量
 }
 
 # 训练模型，显示验证集MAE
+# 由于学习率降低，需要更多迭代次数
 evals_result = {}
 xgb_model = xgb.train(
     params,
     dtrain,
-    num_boost_round=2500,              # 增加最大迭代次数
+    num_boost_round=4000,              # 增加最大迭代次数（配合低学习率）
     evals=[(dtrain, 'train'), (dval, 'validation')],
-    early_stopping_rounds=200,          # 增加early stopping轮数
+    early_stopping_rounds=250,          # 增加early stopping轮数，更耐心等待
     evals_result=evals_result,
     verbose_eval=100                    # 每100轮显示一次
 )
@@ -300,7 +334,7 @@ print("-" * 80)
 print("训练完成!")
 
 # 获取最佳迭代次数
-best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 2500
+best_iteration = xgb_model.best_iteration if hasattr(xgb_model, 'best_iteration') else 4000
 print(f"\n最佳迭代次数: {best_iteration}")
 
 # 显示训练过程中的MAE
@@ -403,7 +437,13 @@ if 'notRepairedDamage' in X_test.columns:
 
 # 处理异常值（与训练集相同的处理）
 if 'power' in X_test.columns:
-    X_test['power'] = X_test['power'].clip(lower=0)
+    # 使用训练集的平均值替换负值（避免数据泄漏）
+    negative_power_test = (X_test['power'] < 0).sum()
+    if negative_power_test > 0:
+        # 使用训练集中非负值的平均值
+        mean_power_train = X[X['power'] >= 0]['power'].mean()
+        print(f"  测试集power负值数量: {negative_power_test}, 使用训练集平均值 {mean_power_train:.2f} 替换")
+        X_test.loc[X_test['power'] < 0, 'power'] = mean_power_train
 if 'kilometer' in X_test.columns:
     # 使用训练集的分位数
     q1 = X['kilometer'].quantile(0.01)
@@ -442,6 +482,27 @@ if 'power' in X_test.columns and 'car_age_years' in X_test.columns:
 # 创建品牌-车型交互特征
 if 'brand' in X_test.columns and 'model' in X_test.columns:
     X_test['brand_model'] = X_test['brand'] * X_test['model']
+
+# 额外特征工程（与训练集保持一致）
+# 创建功率-里程交互特征
+if 'power' in X_test.columns and 'kilometer' in X_test.columns:
+    X_test['power_km_interaction'] = X_test['power'] * X_test['kilometer'] / 1000
+
+# 创建车龄平方特征
+if 'car_age_years' in X_test.columns:
+    X_test['car_age_years_sq'] = X_test['car_age_years'] ** 2
+
+# 创建功率平方特征
+if 'power' in X_test.columns:
+    X_test['power_sq'] = X_test['power'] ** 2 / 1000
+
+# 创建品牌-功率交互特征
+if 'brand' in X_test.columns and 'power' in X_test.columns:
+    X_test['brand_power'] = X_test['brand'] * X_test['power'] / 100
+
+# 创建车型-功率交互特征
+if 'model' in X_test.columns and 'power' in X_test.columns:
+    X_test['model_power'] = X_test['model'] * X_test['power'] / 100
 
 # 处理缺失值（使用训练集的统计量，与训练集保持一致）
 print("\n处理测试集缺失值...")
