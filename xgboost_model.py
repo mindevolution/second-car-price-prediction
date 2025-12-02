@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import xgboost as xgb
+import lightgbm as lgb
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 import warnings
@@ -407,9 +408,78 @@ feature_importance = pd.DataFrame({
 print(feature_importance.head(15).to_string(index=False))
 
 # ============================================================================
-# 8. 读取测试数据并进行预测
+# 8. 模型集成（XGBoost + LightGBM）
 # ============================================================================
-print("\n8. 读取测试数据并进行预测...")
+print("\n8. 模型集成 (XGBoost + LightGBM)...")
+print("=" * 80)
+
+# 8.1 训练LightGBM模型
+print("\n8.1 训练LightGBM模型...")
+lgb_params = {
+    'objective': 'mae',
+    'metric': 'mae',
+    'n_estimators': 10000,
+    'learning_rate': 0.03,
+    'num_leaves': 31,
+    'max_depth': -1,
+    'subsample': 0.9,
+    'colsample_bytree': 0.9,
+    'random_state': 42,
+    'n_jobs': -1,
+    'verbose': -1
+}
+
+lgb_model = lgb.LGBMRegressor(**lgb_params)
+lgb_model.fit(
+    X_train, y_train_log,
+    eval_set=[(X_val, y_val_log)],
+    eval_metric='mae',
+    callbacks=[lgb.early_stopping(250, verbose=True)]
+)
+
+# 8.2 集成模型评估
+print("\n8.2 集成模型评估...")
+# 获取LightGBM预测
+y_val_pred_lgb_log = lgb_model.predict(X_val)
+y_val_pred_lgb = np.expm1(y_val_pred_lgb_log)
+val_mae_lgb = mean_absolute_error(y_val_orig, y_val_pred_lgb)
+
+# 集成预测（加权平均）
+ensemble_weight_xgb = 0.7  # XGBoost权重
+ensemble_weight_lgb = 0.3  # LightGBM权重
+y_val_pred_ensemble = (y_val_pred * ensemble_weight_xgb) + (y_val_pred_lgb * ensemble_weight_lgb)
+val_mae_ensemble = mean_absolute_error(y_val_orig, y_val_pred_ensemble)
+
+print("\n模型性能对比:")
+print(f"  - XGBoost MAE: {val_mae:.2f}")
+print(f"  - LightGBM MAE: {val_mae_lgb:.2f}")
+print(f"  - 集成模型 MAE: {val_mae_ensemble:.2f}")
+
+improvement_xgb = ((val_mae - val_mae_ensemble) / val_mae) * 100
+improvement_lgb = ((val_mae_lgb - val_mae_ensemble) / val_mae_lgb) * 100
+print(f"  集成模型相对XGBoost提升: {improvement_xgb:.2f}%")
+print(f"  集成模型相对LightGBM提升: {improvement_lgb:.2f}%")
+
+# ============================================================================
+# 9. 特征重要性
+# ============================================================================
+print("\n9. 特征重要性 (Top 15):")
+print("=" * 80)
+# 获取特征重要性
+importance_dict = xgb_model.get_score(importance_type='weight')
+# XGBoost使用f0, f1, f2...作为特征名
+all_features = X.columns.tolist()
+feature_importance = pd.DataFrame({
+    'feature': all_features,
+    'importance': [importance_dict.get(f'f{i}', 0) for i in range(len(all_features))]
+}).sort_values('importance', ascending=False)
+
+print(feature_importance.head(15).to_string(index=False))
+
+# ============================================================================
+# 10. 读取测试数据并进行预测
+# ============================================================================
+print("\n10. 读取测试数据并进行预测...")
 print("=" * 80)
 
 # 读取测试数据
@@ -574,13 +644,13 @@ X_test = X_test[X.columns]
 print(f"测试集缺失值总数: {X_test.isnull().sum().sum()}")
 
 # ============================================================================
-# 9. 使用全部训练数据重新训练最终模型
+# 11. 使用全部训练数据重新训练最终模型
 # ============================================================================
-print("\n9. 使用全部训练数据重新训练最终模型...")
+print("\n11. 使用全部训练数据重新训练最终模型...")
 print("=" * 80)
 
-# 使用全部训练数据重新训练（用于测试集预测）
-print("\n使用全部数据重新训练最终模型...")
+# 11.1 重新训练XGBoost
+print("\n11.1 重新训练XGBoost...")
 dtrain_full = xgb.DMatrix(X, label=y_log)
 xgb_final = xgb.train(
     params,
@@ -589,21 +659,33 @@ xgb_final = xgb.train(
     verbose_eval=100
 )
 
+# 11.2 重新训练LightGBM
+print("\n11.2 重新训练LightGBM...")
+lgb_final = lgb.LGBMRegressor(**lgb_params)
+# 使用最佳迭代次数
+lgb_final.n_estimators = lgb_model.best_iteration_ if lgb_model.best_iteration_ else 10000
+lgb_final.fit(X, y_log)
+
 # ============================================================================
-# 10. 对测试集进行预测
+# 12. 对测试集进行预测
 # ============================================================================
-print("\n10. 对测试集进行预测...")
+print("\n12. 对测试集进行预测...")
 print("=" * 80)
 
-# 创建测试集DMatrix
+# 12.1 获取XGBoost预测
+print("生成XGBoost预测...")
 dtest = xgb.DMatrix(X_test)
+y_test_pred_xgb_log = xgb_final.predict(dtest)
+y_test_pred_xgb = np.expm1(y_test_pred_xgb_log)
 
-# 进行预测（预测结果是对数尺度）
-print("生成预测...")
-y_test_pred_log = xgb_final.predict(dtest)
+# 12.2 获取LightGBM预测
+print("生成LightGBM预测...")
+y_test_pred_lgb_log = lgb_final.predict(X_test)
+y_test_pred_lgb = np.expm1(y_test_pred_lgb_log)
 
-# 转换回原始尺度
-y_test_pred = np.expm1(y_test_pred_log)
+# 12.3 集成预测
+print("生成集成预测...")
+y_test_pred = (y_test_pred_xgb * ensemble_weight_xgb) + (y_test_pred_lgb * ensemble_weight_lgb)
 
 # 确保预测值非负
 y_test_pred = np.maximum(y_test_pred, 0)
@@ -615,9 +697,9 @@ print(f"  均值: {y_test_pred.mean():.2f}")
 print(f"  中位数: {np.median(y_test_pred):.2f}")
 
 # ============================================================================
-# 11. 生成预测结果并保存
+# 13. 生成预测结果并保存
 # ============================================================================
-print("\n11. 保存预测结果...")
+print("\n13. 保存预测结果...")
 print("=" * 80)
 
 # 创建结果DataFrame
@@ -643,8 +725,10 @@ print("\n" + "=" * 80)
 print("完成!")
 print("=" * 80)
 print(f"\n模型总结:")
-print(f"  - 训练集MAE: {train_mae:.2f}")
-print(f"  - 验证集MAE: {val_mae:.2f}")
-print(f"  - 最佳迭代次数: {best_iteration}")
+print(f"  - XGBoost验证集MAE: {val_mae:.2f}")
+print(f"  - LightGBM验证集MAE: {val_mae_lgb:.2f}")
+print(f"  - 集成模型验证集MAE: {val_mae_ensemble:.2f}")
+print(f"  - 最佳XGBoost迭代次数: {best_iteration}")
+print(f"  - 最佳LightGBM迭代次数: {lgb_model.best_iteration_}")
 print(f"  - 测试集预测数量: {len(result_df)}")
 print("=" * 80)
