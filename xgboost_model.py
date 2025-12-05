@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 import xgboost as xgb
 import lightgbm as lgb
+import catboost as cb
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 import warnings
@@ -408,9 +409,9 @@ feature_importance = pd.DataFrame({
 print(feature_importance.head(15).to_string(index=False))
 
 # ============================================================================
-# 8. 模型集成（XGBoost + LightGBM）
+# 8. 模型集成（XGBoost + LightGBM + CatBoost）
 # ============================================================================
-print("\n8. 模型集成 (XGBoost + LightGBM)...")
+print("\n8. 模型集成 (XGBoost + LightGBM + CatBoost)...")
 print("=" * 80)
 
 # 8.1 训练LightGBM模型
@@ -437,28 +438,56 @@ lgb_model.fit(
     callbacks=[lgb.early_stopping(250, verbose=True)]
 )
 
-# 8.2 集成模型评估
-print("\n8.2 集成模型评估...")
+# 8.2 训练CatBoost模型
+print("\n8.2 训练CatBoost模型...")
+cb_params = {
+    'loss_function': 'MAE',
+    'eval_metric': 'MAE',
+    'iterations': 10000,
+    'learning_rate': 0.03,
+    'depth': 10,
+    'random_seed': 42,
+    'verbose': 100,
+    'early_stopping_rounds': 250,
+    'task_type': 'CPU'
+}
+
+cb_model = cb.CatBoostRegressor(**cb_params)
+cb_model.fit(
+    X_train, y_train_log,
+    eval_set=[(X_val, y_val_log)],
+)
+
+# 8.3 集成模型评估
+print("\n8.3 集成模型评估...")
 # 获取LightGBM预测
 y_val_pred_lgb_log = lgb_model.predict(X_val)
 y_val_pred_lgb = np.expm1(y_val_pred_lgb_log)
 val_mae_lgb = mean_absolute_error(y_val_orig, y_val_pred_lgb)
 
+# 获取CatBoost预测
+y_val_pred_cb_log = cb_model.predict(X_val)
+y_val_pred_cb = np.expm1(y_val_pred_cb_log)
+val_mae_cb = mean_absolute_error(y_val_orig, y_val_pred_cb)
+
+
 # 集成预测（加权平均）
-ensemble_weight_xgb = 0.7  # XGBoost权重
-ensemble_weight_lgb = 0.3  # LightGBM权重
-y_val_pred_ensemble = (y_val_pred * ensemble_weight_xgb) + (y_val_pred_lgb * ensemble_weight_lgb)
+ensemble_weight_xgb = 0.6  # XGBoost权重
+ensemble_weight_lgb = 0.2  # LightGBM权重
+ensemble_weight_cb = 0.2   # CatBoost权重
+y_val_pred_ensemble = (y_val_pred * ensemble_weight_xgb) + \
+                      (y_val_pred_lgb * ensemble_weight_lgb) + \
+                      (y_val_pred_cb * ensemble_weight_cb)
 val_mae_ensemble = mean_absolute_error(y_val_orig, y_val_pred_ensemble)
 
 print("\n模型性能对比:")
 print(f"  - XGBoost MAE: {val_mae:.2f}")
 print(f"  - LightGBM MAE: {val_mae_lgb:.2f}")
+print(f"  - CatBoost MAE: {val_mae_cb:.2f}")
 print(f"  - 集成模型 MAE: {val_mae_ensemble:.2f}")
 
 improvement_xgb = ((val_mae - val_mae_ensemble) / val_mae) * 100
-improvement_lgb = ((val_mae_lgb - val_mae_ensemble) / val_mae_lgb) * 100
-print(f"  集成模型相对XGBoost提升: {improvement_xgb:.2f}%")
-print(f"  集成模型相对LightGBM提升: {improvement_lgb:.2f}%")
+print(f"\n  集成模型相对XGBoost提升: {improvement_xgb:.2f}%")
 
 # ============================================================================
 # 9. 特征重要性
@@ -666,6 +695,13 @@ lgb_final = lgb.LGBMRegressor(**lgb_params)
 lgb_final.n_estimators = lgb_model.best_iteration_ if lgb_model.best_iteration_ else 10000
 lgb_final.fit(X, y_log)
 
+# 11.3 重新训练CatBoost
+print("\n11.3 重新训练CatBoost...")
+cb_final = cb.CatBoostRegressor(**cb_params)
+# 使用最佳迭代次数
+cb_final.set_params(iterations=cb_model.get_best_iteration())
+cb_final.fit(X, y_log)
+
 # ============================================================================
 # 12. 对测试集进行预测
 # ============================================================================
@@ -683,9 +719,16 @@ print("生成LightGBM预测...")
 y_test_pred_lgb_log = lgb_final.predict(X_test)
 y_test_pred_lgb = np.expm1(y_test_pred_lgb_log)
 
-# 12.3 集成预测
+# 12.3 获取CatBoost预测
+print("生成CatBoost预测...")
+y_test_pred_cb_log = cb_final.predict(X_test)
+y_test_pred_cb = np.expm1(y_test_pred_cb_log)
+
+# 12.4 集成预测
 print("生成集成预测...")
-y_test_pred = (y_test_pred_xgb * ensemble_weight_xgb) + (y_test_pred_lgb * ensemble_weight_lgb)
+y_test_pred = (y_test_pred_xgb * ensemble_weight_xgb) + \
+              (y_test_pred_lgb * ensemble_weight_lgb) + \
+              (y_test_pred_cb * ensemble_weight_cb)
 
 # 确保预测值非负
 y_test_pred = np.maximum(y_test_pred, 0)
@@ -727,8 +770,10 @@ print("=" * 80)
 print(f"\n模型总结:")
 print(f"  - XGBoost验证集MAE: {val_mae:.2f}")
 print(f"  - LightGBM验证集MAE: {val_mae_lgb:.2f}")
+print(f"  - CatBoost验证集MAE: {val_mae_cb:.2f}")
 print(f"  - 集成模型验证集MAE: {val_mae_ensemble:.2f}")
 print(f"  - 最佳XGBoost迭代次数: {best_iteration}")
 print(f"  - 最佳LightGBM迭代次数: {lgb_model.best_iteration_}")
+print(f"  - 最佳CatBoost迭代次数: {cb_model.get_best_iteration()}")
 print(f"  - 测试集预测数量: {len(result_df)}")
 print("=" * 80)
