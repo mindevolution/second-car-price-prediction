@@ -12,7 +12,7 @@ warnings.filterwarnings('ignore')
 # 模型参数配置
 # ============================================================================
 # 训练参数
-MAX_BOOST_ROUNDS = 10000        # 最大训练轮数（适用于所有模型）
+MAX_BOOST_ROUNDS = 5000        # 最大训练轮数（适用于所有模型）
 EARLY_STOPPING_ROUNDS = 250     # 早停轮数
 TRAIN_SIZE = 127500             # 训练集大小
 VAL_SIZE = 22500                # 验证集大小
@@ -178,30 +178,75 @@ if 'kilometer' in X.columns:
 
 # 2.5 特征工程
 print("\n特征工程...")
-# 创建车龄特征（从注册日期到2016年3月，假设数据是2016年的）
-if 'regDate' in X.columns:
-    # 将regDate转换为日期格式
+
+# 2.5.1 时间相关特征（增强版）
+print("\n2.5.1 时间相关特征...")
+if 'regDate' in X.columns and 'creatDate' in X.columns:
+    # 将日期转换为日期格式
     X['regDate_parsed'] = pd.to_datetime(X['regDate'].astype(str), format='%Y%m%d', errors='coerce')
+    X['creatDate_parsed'] = pd.to_datetime(X['creatDate'].astype(str), format='%Y%m%d', errors='coerce')
+    
     # 假设当前日期是2016年3月（根据creatDate推断）
     reference_date = pd.Timestamp('2016-03-01')
+    
+    # 车龄特征
     X['car_age_days'] = (reference_date - X['regDate_parsed']).dt.days
     X['car_age_years'] = X['car_age_days'] / 365.25
-    # 删除临时列
-    X.drop('regDate_parsed', axis=1, inplace=True)
-    print(f"  创建车龄特征: car_age_years")
-
-# 创建广告创建时间特征
-if 'creatDate' in X.columns:
-    X['creatDate_parsed'] = pd.to_datetime(X['creatDate'].astype(str), format='%Y%m%d', errors='coerce')
+    X['days_since_reg'] = (X['creatDate_parsed'] - X['regDate_parsed']).dt.days  # 注册到上架的天数
+    
+    # 创建时间特征
     X['creat_year'] = X['creatDate_parsed'].dt.year
     X['creat_month'] = X['creatDate_parsed'].dt.month
-    X.drop('creatDate_parsed', axis=1, inplace=True)
-    print(f"  创建时间特征: creat_year, creat_month")
+    X['creat_day'] = X['creatDate_parsed'].dt.day
+    X['creat_weekday'] = X['creatDate_parsed'].dt.dayofweek  # 0=Monday, 6=Sunday
+    X['creat_season'] = ((X['creat_month'] - 1) // 3) + 1  # 1=Spring, 2=Summer, 3=Fall, 4=Winter
+    X['is_weekend'] = (X['creat_weekday'] >= 5).astype(int)  # 1 if Saturday/Sunday
+    
+    # 注册时间特征
+    X['reg_year'] = X['regDate_parsed'].dt.year
+    X['reg_month'] = X['regDate_parsed'].dt.month
+    X['reg_weekday'] = X['regDate_parsed'].dt.dayofweek
+    X['reg_season'] = ((X['reg_month'] - 1) // 3) + 1
+    
+    # 删除临时列
+    X.drop(['regDate_parsed', 'creatDate_parsed'], axis=1, inplace=True)
+    print(f"  ✓ 创建车龄特征: car_age_days, car_age_years, days_since_reg")
+    print(f"  ✓ 创建时间特征: creat_year, creat_month, creat_day, creat_weekday, creat_season, is_weekend")
+    print(f"  ✓ 创建注册特征: reg_year, reg_month, reg_weekday, reg_season")
 
+# 2.5.2 统计特征（品牌/车型相关）
+print("\n2.5.2 统计特征（品牌/车型相关）...")
+if 'brand' in X.columns:
+    # 品牌价格统计（使用训练数据）
+    brand_price_stats = train_df.groupby('brand')['price'].agg(['mean', 'std', 'count']).reset_index()
+    brand_price_stats.columns = ['brand', 'brand_price_mean', 'brand_price_std', 'brand_count']
+    X = X.merge(brand_price_stats, on='brand', how='left')
+    
+    # 填充可能的缺失值
+    X['brand_price_mean'].fillna(train_df['price'].mean(), inplace=True)
+    X['brand_price_std'].fillna(train_df['price'].std(), inplace=True)
+    X['brand_count'].fillna(0, inplace=True)
+    
+    print(f"  ✓ 创建品牌统计特征: brand_price_mean, brand_price_std, brand_count")
+
+if 'model' in X.columns:
+    # 车型价格统计
+    model_price_stats = train_df.groupby('model')['price'].agg(['mean', 'count']).reset_index()
+    model_price_stats.columns = ['model', 'model_price_mean', 'model_count']
+    X = X.merge(model_price_stats, on='model', how='left')
+    
+    # 填充可能的缺失值
+    X['model_price_mean'].fillna(train_df['price'].mean(), inplace=True)
+    X['model_count'].fillna(0, inplace=True)
+    
+    print(f"  ✓ 创建车型统计特征: model_price_mean, model_count")
+
+# 2.5.3 基础交互特征
+print("\n2.5.3 基础交互特征...")
 # 创建功率密度特征（功率/里程）
 if 'power' in X.columns and 'kilometer' in X.columns:
     X['power_per_km'] = X['power'] / (X['kilometer'] + 1)  # 避免除零
-    print(f"  创建功率密度特征: power_per_km")
+    print(f"  ✓ 创建功率密度特征: power_per_km")
 
 # 创建高相关性特征的组合（基于EDA报告）
 if 'v_12' in X.columns and 'v_8' in X.columns and 'v_0' in X.columns:
@@ -247,7 +292,24 @@ if 'brand' in X.columns and 'power' in X.columns:
 # 创建车型-功率交互特征
 if 'model' in X.columns and 'power' in X.columns:
     X['model_power'] = X['model'] * X['power'] / 100
-    print(f"  创建车型-功率交互特征: model_power")
+    print(f"  ✓ 创建车型-功率交互特征: model_power")
+
+# 2.5.4 多项式特征（二次项）
+print("\n2.5.4 多项式特征（二次项）...")
+# Power的二次项
+if 'power' in X.columns:
+    X['power_squared'] = X['power'] ** 2
+    print(f"  ✓ 创建功率二次项: power_squared")
+
+# Kilometer的二次项
+if 'kilometer' in X.columns:
+    X['kilometer_squared'] = X['kilometer'] ** 2
+    print(f"  ✓ 创建里程二次项: kilometer_squared")
+
+# Car age的二次项（如果还没创建）
+if 'car_age_years' in X.columns and 'car_age_years_sq' not in X.columns:
+    X['car_age_years_sq'] = X['car_age_years'] ** 2
+    print(f"  ✓ 创建车龄二次项: car_age_years_sq")
 
 # 2.6 确保所有特征都是数值型
 print("\n确保所有特征都是数值型...")
@@ -425,26 +487,103 @@ print(f"  均值: {y_val_orig.mean():.2f}")
 print(f"  中位数: {np.median(y_val_orig):.2f}")
 
 # ============================================================================
-# 7. 特征重要性
+# 7. 特征重要性分析与特征选择
 # ============================================================================
-print("\n7. 特征重要性 (Top 15):")
+print("\n7. 特征重要性分析与特征选择...")
 print("=" * 80)
-# 获取特征重要性
+
+# 7.1 获取特征重要性
+print("\n7.1 特征重要性分析...")
 importance_dict = xgb_model.get_score(importance_type='weight')
-# XGBoost使用f0, f1, f2...作为特征名
 all_features = X.columns.tolist()
 feature_importance = pd.DataFrame({
     'feature': all_features,
     'importance': [importance_dict.get(f'f{i}', 0) for i in range(len(all_features))]
 }).sort_values('importance', ascending=False)
 
-print(feature_importance.head(15).to_string(index=False))
+print("\nTop 20 重要特征:")
+print(feature_importance.head(20).to_string(index=False))
+
+print(f"\nBottom 10 特征:")
+print(feature_importance.tail(10).to_string(index=False))
+
+# 7.2 特征选择策略
+print("\n7.2 特征选择...")
+# 计算重要性阈值（移除底部15%的特征）
+importance_threshold_percentile = 15  # 移除底部15%
+n_features_to_remove = int(len(all_features) * (importance_threshold_percentile / 100))
+n_features_to_keep = len(all_features) - n_features_to_remove
+
+# 选择Top特征
+selected_features = feature_importance.head(n_features_to_keep)['feature'].tolist()
+removed_features = feature_importance.tail(n_features_to_remove)['feature'].tolist()
+
+print(f"  原始特征数: {len(all_features)}")
+print(f"  保留特征数: {len(selected_features)} ({len(selected_features)/len(all_features)*100:.1f}%)")
+print(f"  移除特征数: {len(removed_features)} ({len(removed_features)/len(all_features)*100:.1f}%)")
+print(f"\n移除的特征: {removed_features[:10]}{'...' if len(removed_features) > 10 else ''}")
+
+# 7.3 使用选择的特征重新训练
+print("\n7.3 使用选择的特征重新训练XGBoost...")
+X_train_selected = X_train[selected_features]
+X_val_selected = X_val[selected_features]
+
+dtrain_selected = xgb.DMatrix(X_train_selected, label=y_train_log)
+dval_selected = xgb.DMatrix(X_val_selected, label=y_val_log)
+
+# 使用相同参数重新训练
+evals_result_selected = {}
+xgb_model_selected = xgb.train(
+    params,
+    dtrain_selected,
+    num_boost_round=MAX_BOOST_ROUNDS,
+    evals=[(dtrain_selected, 'train'), (dval_selected, 'validation')],
+    early_stopping_rounds=EARLY_STOPPING_ROUNDS,
+    evals_result=evals_result_selected,
+    verbose_eval=False  # 静默训练
+)
+
+# 评估特征选择后的模型
+y_val_pred_selected_log = xgb_model_selected.predict(dval_selected)
+y_val_pred_selected = np.expm1(y_val_pred_selected_log)
+val_mae_selected = mean_absolute_error(y_val_orig, y_val_pred_selected)
+val_rmse_selected = np.sqrt(mean_squared_error(y_val_orig, y_val_pred_selected))
+
+print(f"\n特征选择前后对比:")
+print(f"  原始模型 - 特征数: {len(all_features)}, MAE: {val_mae:.2f}, RMSE: {val_rmse:.2f}")
+print(f"  选择后模型 - 特征数: {len(selected_features)}, MAE: {val_mae_selected:.2f}, RMSE: {val_rmse_selected:.2f}")
+
+mae_improvement = ((val_mae - val_mae_selected) / val_mae) * 100
+print(f"  MAE改进: {mae_improvement:.2f}%")
+
+# 7.4 选择更好的模型
+if val_mae_selected < val_mae:
+    print(f"\n✅ 特征选择后模型更优，使用选择的特征集")
+    # 更新为选择后的特征和模型
+    X_train = X_train_selected
+    X_val = X_val_selected
+    dtrain = dtrain_selected
+    dval = dval_selected
+    xgb_model = xgb_model_selected
+    val_mae = val_mae_selected
+    val_rmse = val_rmse_selected
+    best_iteration = xgb_model_selected.best_iteration
+    use_selected_features = True
+    # 重新计算预测
+    y_val_pred = y_val_pred_selected
+else:
+    print(f"\n⚠️ 原始模型更优，保留所有特征")
+    use_selected_features = False
+    selected_features = all_features
+
+print(f"\n最终使用特征数: {len(selected_features)}")
 
 # ============================================================================
 # 8. 模型集成（XGBoost + LightGBM + CatBoost）
 # ============================================================================
 print("\n8. 模型集成 (XGBoost + LightGBM + CatBoost)...")
 print("=" * 80)
+print(f"使用特征数: {len(selected_features)}")
 
 # 8.1 训练LightGBM模型
 print("\n8.1 训练LightGBM模型...")
@@ -544,21 +683,6 @@ improvement_xgb = ((val_mae - val_mae_ensemble) / val_mae) * 100
 print(f"\n  集成模型相对XGBoost提升: {improvement_xgb:.2f}%")
 print(f"  集成模型相对最佳单模型提升: {improvement_vs_best:.2f}%")
 
-# ============================================================================
-# 9. 特征重要性
-# ============================================================================
-print("\n9. 特征重要性 (Top 15):")
-print("=" * 80)
-# 获取特征重要性
-importance_dict = xgb_model.get_score(importance_type='weight')
-# XGBoost使用f0, f1, f2...作为特征名
-all_features = X.columns.tolist()
-feature_importance = pd.DataFrame({
-    'feature': all_features,
-    'importance': [importance_dict.get(f'f{i}', 0) for i in range(len(all_features))]
-}).sort_values('importance', ascending=False)
-
-print(feature_importance.head(15).to_string(index=False))
 
 # ============================================================================
 # 10. 读取测试数据并进行预测
@@ -608,19 +732,61 @@ if 'kilometer' in X_test.columns:
     X_test['kilometer'] = X_test['kilometer'].clip(lower=q1, upper=q99)
 
 # 特征工程（与训练集相同的特征工程）
-if 'regDate' in X_test.columns:
+print("\n应用特征工程到测试集...")
+
+# 时间相关特征（增强版）
+print("  时间特征...")
+if 'regDate' in X_test.columns and 'creatDate' in X_test.columns:
     X_test['regDate_parsed'] = pd.to_datetime(X_test['regDate'].astype(str), format='%Y%m%d', errors='coerce')
+    X_test['creatDate_parsed'] = pd.to_datetime(X_test['creatDate'].astype(str), format='%Y%m%d', errors='coerce')
+    
     reference_date = pd.Timestamp('2016-03-01')
+    
+    # 车龄特征
     X_test['car_age_days'] = (reference_date - X_test['regDate_parsed']).dt.days
     X_test['car_age_years'] = X_test['car_age_days'] / 365.25
-    X_test.drop('regDate_parsed', axis=1, inplace=True)
-
-if 'creatDate' in X_test.columns:
-    X_test['creatDate_parsed'] = pd.to_datetime(X_test['creatDate'].astype(str), format='%Y%m%d', errors='coerce')
+    X_test['days_since_reg'] = (X_test['creatDate_parsed'] - X_test['regDate_parsed']).dt.days
+    
+    # 创建时间特征
     X_test['creat_year'] = X_test['creatDate_parsed'].dt.year
     X_test['creat_month'] = X_test['creatDate_parsed'].dt.month
-    X_test.drop('creatDate_parsed', axis=1, inplace=True)
+    X_test['creat_day'] = X_test['creatDate_parsed'].dt.day
+    X_test['creat_weekday'] = X_test['creatDate_parsed'].dt.dayofweek
+    X_test['creat_season'] = ((X_test['creat_month'] - 1) // 3) + 1
+    X_test['is_weekend'] = (X_test['creat_weekday'] >= 5).astype(int)
+    
+    # 注册时间特征
+    X_test['reg_year'] = X_test['regDate_parsed'].dt.year
+    X_test['reg_month'] = X_test['regDate_parsed'].dt.month
+    X_test['reg_weekday'] = X_test['regDate_parsed'].dt.dayofweek
+    X_test['reg_season'] = ((X_test['reg_month'] - 1) // 3) + 1
+    
+    X_test.drop(['regDate_parsed', 'creatDate_parsed'], axis=1, inplace=True)
+    print("    ✓ 车龄、创建时间、注册时间特征")
 
+# 统计特征（使用训练集的统计信息）
+print("  统计特征（使用训练集统计）...")
+if 'brand' in X_test.columns:
+    # 使用训练集的品牌统计
+    brand_price_stats = train_df.groupby('brand')['price'].agg(['mean', 'std', 'count']).reset_index()
+    brand_price_stats.columns = ['brand', 'brand_price_mean', 'brand_price_std', 'brand_count']
+    X_test = X_test.merge(brand_price_stats, on='brand', how='left')
+    X_test['brand_price_mean'].fillna(train_df['price'].mean(), inplace=True)
+    X_test['brand_price_std'].fillna(train_df['price'].std(), inplace=True)
+    X_test['brand_count'].fillna(0, inplace=True)
+    print("    ✓ 品牌统计特征")
+
+if 'model' in X_test.columns:
+    # 使用训练集的车型统计
+    model_price_stats = train_df.groupby('model')['price'].agg(['mean', 'count']).reset_index()
+    model_price_stats.columns = ['model', 'model_price_mean', 'model_count']
+    X_test = X_test.merge(model_price_stats, on='model', how='left')
+    X_test['model_price_mean'].fillna(train_df['price'].mean(), inplace=True)
+    X_test['model_count'].fillna(0, inplace=True)
+    print("    ✓ 车型统计特征")
+
+# 基础交互特征
+print("  基础交互特征...")
 if 'power' in X_test.columns and 'kilometer' in X_test.columns:
     X_test['power_per_km'] = X_test['power'] / (X_test['kilometer'] + 1)
 
@@ -640,18 +806,9 @@ if 'power' in X_test.columns and 'car_age_years' in X_test.columns:
 if 'brand' in X_test.columns and 'model' in X_test.columns:
     X_test['brand_model'] = X_test['brand'] * X_test['model']
 
-# 额外特征工程（与训练集保持一致）
 # 创建功率-里程交互特征
 if 'power' in X_test.columns and 'kilometer' in X_test.columns:
     X_test['power_km_interaction'] = X_test['power'] * X_test['kilometer'] / 1000
-
-# 创建车龄平方特征
-if 'car_age_years' in X_test.columns:
-    X_test['car_age_years_sq'] = X_test['car_age_years'] ** 2
-
-# 创建功率平方特征
-if 'power' in X_test.columns:
-    X_test['power_sq'] = X_test['power'] ** 2 / 1000
 
 # 创建品牌-功率交互特征
 if 'brand' in X_test.columns and 'power' in X_test.columns:
@@ -660,6 +817,22 @@ if 'brand' in X_test.columns and 'power' in X_test.columns:
 # 创建车型-功率交互特征
 if 'model' in X_test.columns and 'power' in X_test.columns:
     X_test['model_power'] = X_test['model'] * X_test['power'] / 100
+
+print("    ✓ 各类交互特征")
+
+# 多项式特征（二次项）
+print("  多项式特征...")
+if 'power' in X_test.columns:
+    X_test['power_squared'] = X_test['power'] ** 2
+    X_test['power_sq'] = X_test['power'] ** 2 / 1000  # 保持与训练集一致
+
+if 'kilometer' in X_test.columns:
+    X_test['kilometer_squared'] = X_test['kilometer'] ** 2
+
+if 'car_age_years' in X_test.columns:
+    X_test['car_age_years_sq'] = X_test['car_age_years'] ** 2
+
+print("    ✓ 二次项特征")
 
 # 处理缺失值（使用训练集的统计量，与训练集保持一致）
 print("\n处理测试集缺失值...")
@@ -718,16 +891,18 @@ for col in X_test.columns:
         X_test[col] = pd.to_numeric(X_test[col], errors='coerce')
         X_test[col].fillna(0, inplace=True)
 
-# 确保测试集包含所有训练集的特征（包括缺失值指示特征）
+# 确保测试集包含所有选择的特征
 # 如果测试集缺少某些特征，添加它们并填充0
-for col in X.columns:
+print(f"\n对齐测试集特征（使用选择的{len(selected_features)}个特征）...")
+for col in selected_features:
     if col not in X_test.columns:
         X_test[col] = 0
         print(f"  添加缺失特征: {col} (填充0)")
 
-# 确保测试集特征顺序与训练集一致
-X_test = X_test[X.columns]
+# 确保测试集只包含选择的特征，且顺序一致
+X_test = X_test[selected_features]
 
+print(f"测试集最终特征数: {X_test.shape[1]}")
 print(f"测试集缺失值总数: {X_test.isnull().sum().sum()}")
 
 # ============================================================================
@@ -735,10 +910,14 @@ print(f"测试集缺失值总数: {X_test.isnull().sum().sum()}")
 # ============================================================================
 print("\n11. 使用全部训练数据重新训练最终模型...")
 print("=" * 80)
+print(f"使用特征数: {len(selected_features)}")
+
+# 准备完整训练数据（使用选择的特征）
+X_full_selected = X[selected_features] if use_selected_features else X
 
 # 11.1 重新训练XGBoost
 print("\n11.1 重新训练XGBoost...")
-dtrain_full = xgb.DMatrix(X, label=y_log)
+dtrain_full = xgb.DMatrix(X_full_selected, label=y_log)
 xgb_final = xgb.train(
     params,
     dtrain_full,
@@ -751,14 +930,14 @@ print("\n11.2 重新训练LightGBM...")
 lgb_final = lgb.LGBMRegressor(**lgb_params)
 # 使用最佳迭代次数
 lgb_final.n_estimators = lgb_model.best_iteration_ if lgb_model.best_iteration_ else MAX_BOOST_ROUNDS
-lgb_final.fit(X, y_log)
+lgb_final.fit(X_full_selected, y_log)
 
 # 11.3 重新训练CatBoost
 print("\n11.3 重新训练CatBoost...")
 cb_final = cb.CatBoostRegressor(**cb_params)
 # 使用最佳迭代次数
 cb_final.set_params(iterations=cb_model.get_best_iteration())
-cb_final.fit(X, y_log)
+cb_final.fit(X_full_selected, y_log)
 
 # ============================================================================
 # 12. 对测试集进行预测

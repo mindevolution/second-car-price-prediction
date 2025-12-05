@@ -1,0 +1,157 @@
+================================================================================
+XGBoost 价格预测模型（带验证集）
+================================================================================
+
+配置参数:
+  - 最大训练轮数: 5000
+  - 早停轮数: 250
+  - 训练集大小: 127500
+  - 验证集大小: 22500
+================================================================================
+
+1. 读取训练数据...
+数据形状: (150000, 31)
+数据列数: 31
+
+2. 数据预处理...
+
+移除无用特征...
+  - 移除 'name': 非数值特征，不用于预测
+  - 移除 'offerType': 常量特征 (唯一值数: 1)
+  - 移除 'seller': 近常量特征 (分布: {0: 149999, 1: 1})
+
+特征数量: 26
+样本数量: 150000
+
+处理缺失值（改进版）...
+缺失值总数: 43492
+
+缺失值分析:
+  model: 1 (0.00%)
+  bodyType: 4506 (3.00%)
+  fuelType: 8680 (5.79%)
+  gearbox: 5981 (3.99%)
+  notRepairedDamage: 24324 (16.22%)
+
+创建缺失值指示特征...
+  创建: model_is_missing
+  创建: bodyType_is_missing
+  创建: fuelType_is_missing
+  创建: gearbox_is_missing
+  创建: notRepairedDamage_is_missing
+
+填充数值型特征...
+  model: 使用均值 47.13 填充 (缺失率: 0.00%)
+  bodyType: 使用均值 1.79 填充 (缺失率: 3.00%)
+  fuelType: 使用均值 0.38 填充 (缺失率: 5.79%)
+  gearbox: 使用均值 0.22 填充 (缺失率: 3.99%)
+  notRepairedDamage: 使用中位数 0.00 填充 (缺失率: 16.22%)
+
+填充分类特征...
+
+处理后缺失值总数: 0
+
+处理异常值...
+
+特征工程...
+
+2.5.1 时间相关特征...
+  ✓ 创建车龄特征: car_age_days, car_age_years, days_since_reg
+  ✓ 创建时间特征: creat_year, creat_month, creat_day, creat_weekday, creat_season, is_weekend
+  ✓ 创建注册特征: reg_year, reg_month, reg_weekday, reg_season
+
+2.5.2 统计特征（品牌/车型相关）...
+  ✓ 创建品牌统计特征: brand_price_mean, brand_price_std, brand_count
+  ✓ 创建车型统计特征: model_price_mean, model_count
+
+2.5.3 基础交互特征...
+  ✓ 创建功率密度特征: power_per_km
+  创建高相关性特征组合: v_high_corr
+  创建里程-车龄交互特征: km_per_year
+  创建功率-车龄交互特征: power_age_ratio
+  创建品牌-车型交互特征: brand_model
+  创建功率-里程交互特征: power_km_interaction
+  创建车龄平方特征: car_age_years_sq
+  创建功率平方特征: power_sq
+  创建品牌-功率交互特征: brand_power
+  ✓ 创建车型-功率交互特征: model_power
+
+2.5.4 多项式特征（二次项）...
+  ✓ 创建功率二次项: power_squared
+  ✓ 创建里程二次项: kilometer_squared
+
+确保所有特征都是数值型...
+最终特征数量: 61
+最终特征数据类型:
+float64    43
+int64      13
+int32       5
+Name: count, dtype: int64
+
+3. 目标变量变换...
+原始价格统计:
+  均值: 5923.33, 中位数: 3250.00, 偏度: 3.3465
+对数变换后统计:
+  均值: 8.04, 中位数: 8.09, 偏度: -0.2617
+
+4. 划分训练集和验证集...
+训练集大小: 127500
+验证集大小: 22500
+训练集/验证集比例: 5.67:1
+总数据量: 150000
+
+5. 训练XGBoost模型...
+================================================================================
+开始训练（显示验证集MAE）...
+--------------------------------------------------------------------------------
+[0]	train-mae:0.96690	validation-mae:0.96353
+[100]	train-mae:0.17069	validation-mae:0.17708
+[200]	train-mae:0.12528	validation-mae:0.13457
+[300]	train-mae:0.11567	validation-mae:0.12664
+[400]	train-mae:0.10925	validation-mae:0.12186
+[500]	train-mae:0.10525	validation-mae:0.11922
+[600]	train-mae:0.10245	validation-mae:0.11763
+[700]	train-mae:0.10000	validation-mae:0.11642
+[800]	train-mae:0.09814	validation-mae:0.11560
+[900]	train-mae:0.09642	validation-mae:0.11490
+[1000]	train-mae:0.09509	validation-mae:0.11440
+[1100]	train-mae:0.09399	validation-mae:0.11406
+[1200]	train-mae:0.09314	validation-mae:0.11382
+[1300]	train-mae:0.09216	validation-mae:0.11350
+[1400]	train-mae:0.09151	validation-mae:0.11331
+[1500]	train-mae:0.09091	validation-mae:0.11313
+[1600]	train-mae:0.09029	validation-mae:0.11298
+[1700]	train-mae:0.08961	validation-mae:0.11285
+[1800]	train-mae:0.08901	validation-mae:0.11268
+[1900]	train-mae:0.08848	validation-mae:0.11255
+[2000]	train-mae:0.08794	validation-mae:0.11243
+[2100]	train-mae:0.08757	validation-mae:0.11234
+[2200]	train-mae:0.08718	validation-mae:0.11225
+[2300]	train-mae:0.08674	validation-mae:0.11216
+[2400]	train-mae:0.08644	validation-mae:0.11210
+[2500]	train-mae:0.08628	validation-mae:0.11208
+[2600]	train-mae:0.08605	validation-mae:0.11204
+[2700]	train-mae:0.08567	validation-mae:0.11197
+[2800]	train-mae:0.08533	validation-mae:0.11191
+[2900]	train-mae:0.08499	validation-mae:0.11184
+[3000]	train-mae:0.08466	validation-mae:0.11179
+[3100]	train-mae:0.08436	validation-mae:0.11174
+[3200]	train-mae:0.08405	validation-mae:0.11169
+[3300]	train-mae:0.08385	validation-mae:0.11165
+[3400]	train-mae:0.08373	validation-mae:0.11162
+[3500]	train-mae:0.08344	validation-mae:0.11156
+[3600]	train-mae:0.08312	validation-mae:0.11152
+[3700]	train-mae:0.08293	validation-mae:0.11149
+[3800]	train-mae:0.08283	validation-mae:0.11148
+[3900]	train-mae:0.08263	validation-mae:0.11145
+[4000]	train-mae:0.08238	validation-mae:0.11141
+[4100]	train-mae:0.08208	validation-mae:0.11139
+[4200]	train-mae:0.08186	validation-mae:0.11137
+[4300]	train-mae:0.08161	validation-mae:0.11133
+[4400]	train-mae:0.08136	validation-mae:0.11130
+[4500]	train-mae:0.08116	validation-mae:0.11128
+[4600]	train-mae:0.08090	validation-mae:0.11124
+[4700]	train-mae:0.08071	validation-mae:0.11123
+[4800]	train-mae:0.08060	validation-mae:0.11122
+[4900]	train-mae:0.08040	validation-mae:0.11120
+[4999]	train-mae:0.08028	validation-mae:0.11118
