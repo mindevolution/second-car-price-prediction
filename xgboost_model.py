@@ -8,8 +8,27 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 import warnings
 warnings.filterwarnings('ignore')
 
+# ============================================================================
+# 模型参数配置
+# ============================================================================
+# 训练参数
+MAX_BOOST_ROUNDS = 10000        # 最大训练轮数（适用于所有模型）
+EARLY_STOPPING_ROUNDS = 250     # 早停轮数
+TRAIN_SIZE = 127500             # 训练集大小
+VAL_SIZE = 22500                # 验证集大小
+RANDOM_STATE = 42               # 随机种子
+
+# 模型权重配置
+VERBOSE_EVAL = 100              # 每N轮显示训练进度
+
 print("=" * 80)
 print("XGBoost 价格预测模型（带验证集）")
+print("=" * 80)
+print(f"\n配置参数:")
+print(f"  - 最大训练轮数: {MAX_BOOST_ROUNDS}")
+print(f"  - 早停轮数: {EARLY_STOPPING_ROUNDS}")
+print(f"  - 训练集大小: {TRAIN_SIZE}")
+print(f"  - 验证集大小: {VAL_SIZE}")
 print("=" * 80)
 
 # ============================================================================
@@ -30,11 +49,27 @@ sale_ids = train_df['SaleID'].copy()
 # ============================================================================
 print("\n2. 数据预处理...")
 
-# 2.1 去掉SaleID特征（但保留用于输出）
-X = train_df.drop(['SaleID', 'price'], axis=1)
+# 2.1 移除无用特征
+print("\n移除无用特征...")
+uninformative_features = ['name', 'offerType', 'seller']
+features_to_drop = ['SaleID', 'price'] + uninformative_features
+
+for feat in uninformative_features:
+    if feat in train_df.columns:
+        print(f"  - 移除 '{feat}': ", end="")
+        if feat == 'name':
+            print("非数值特征，不用于预测")
+        elif feat == 'offerType':
+            unique_vals = train_df[feat].nunique()
+            print(f"常量特征 (唯一值数: {unique_vals})")
+        elif feat == 'seller':
+            value_counts = train_df[feat].value_counts()
+            print(f"近常量特征 (分布: {value_counts.to_dict()})")
+
+X = train_df.drop([col for col in features_to_drop if col in train_df.columns], axis=1)
 y = train_df['price'].copy()
 
-print(f"特征数量: {X.shape[1]}")
+print(f"\n特征数量: {X.shape[1]}")
 print(f"样本数量: {X.shape[0]}")
 
 # 2.2 处理特殊值 "-" 在 notRepairedDamage 字段
@@ -243,16 +278,13 @@ print(f"  均值: {y_log.mean():.2f}, 中位数: {y_log.median():.2f}, 偏度: {
 # 4. 划分训练集和验证集
 # ============================================================================
 print("\n4. 划分训练集和验证集...")
-# 使用固定数量：13万训练集，2万验证集
-train_size = 127500
-val_size = 22500
 
 # 使用随机划分，但确保训练集和验证集的数量
 X_train, X_val, y_train_log, y_val_log = train_test_split(
     X, y_log, 
-    train_size=train_size,
-    test_size=val_size,
-    random_state=42,
+    train_size=TRAIN_SIZE,
+    test_size=VAL_SIZE,
+    random_state=RANDOM_STATE,
     shuffle=True
 )
 
@@ -313,7 +345,7 @@ params = {
     'gamma': 0.1,                      # 降低gamma（从0.3到0.2），允许更多分割
     'reg_alpha': 0.1,                  # 降低L1正则化（从0.5到0.3），减少过度约束
     'reg_lambda': 2,                   # 降低L2正则化（从5到3），平衡正则化
-    'random_state': 42,
+    'random_state': RANDOM_STATE,
     'eval_metric': 'mae',              # 使用MAE作为评估指标
     'tree_method': 'hist',             # 使用hist方法，更快
     'max_bin': 512                     # 保持bin数量
@@ -325,11 +357,11 @@ evals_result = {}
 xgb_model = xgb.train(
     params,
     dtrain,
-    num_boost_round=10000,              # 增加最大迭代次数（配合低学习率）
+    num_boost_round=MAX_BOOST_ROUNDS,              # 增加最大迭代次数（配合低学习率）
     evals=[(dtrain, 'train'), (dval, 'validation')],
-    early_stopping_rounds=250,          # 增加early stopping轮数，更耐心等待
+    early_stopping_rounds=EARLY_STOPPING_ROUNDS,   # 增加early stopping轮数，更耐心等待
     evals_result=evals_result,
-    verbose_eval=100                    # 每100轮显示一次
+    verbose_eval=VERBOSE_EVAL                      # 每N轮显示一次
 )
 
 print("-" * 80)
@@ -419,13 +451,13 @@ print("\n8.1 训练LightGBM模型...")
 lgb_params = {
     'objective': 'mae',
     'metric': 'mae',
-    'n_estimators': 10000,
+    'n_estimators': MAX_BOOST_ROUNDS,
     'learning_rate': 0.03,
     'num_leaves': 31,
     'max_depth': -1,
     'subsample': 0.9,
     'colsample_bytree': 0.9,
-    'random_state': 42,
+    'random_state': RANDOM_STATE,
     'n_jobs': -1,
     'verbose': -1
 }
@@ -435,7 +467,7 @@ lgb_model.fit(
     X_train, y_train_log,
     eval_set=[(X_val, y_val_log)],
     eval_metric='mae',
-    callbacks=[lgb.early_stopping(250, verbose=True)]
+    callbacks=[lgb.early_stopping(EARLY_STOPPING_ROUNDS, verbose=True)]
 )
 
 # 8.2 训练CatBoost模型
@@ -443,12 +475,12 @@ print("\n8.2 训练CatBoost模型...")
 cb_params = {
     'loss_function': 'MAE',
     'eval_metric': 'MAE',
-    'iterations': 10000,
+    'iterations': MAX_BOOST_ROUNDS,
     'learning_rate': 0.03,
     'depth': 10,
-    'random_seed': 42,
-    'verbose': 100,
-    'early_stopping_rounds': 250,
+    'random_seed': RANDOM_STATE,
+    'verbose': VERBOSE_EVAL,
+    'early_stopping_rounds': EARLY_STOPPING_ROUNDS,
     'task_type': 'CPU'
 }
 
@@ -470,24 +502,47 @@ y_val_pred_cb_log = cb_model.predict(X_val)
 y_val_pred_cb = np.expm1(y_val_pred_cb_log)
 val_mae_cb = mean_absolute_error(y_val_orig, y_val_pred_cb)
 
+print("\n模型性能对比:")
+print(f"  - XGBoost MAE: {val_mae:.2f}")
+print(f"  - LightGBM MAE: {val_mae_lgb:.2f}")
+print(f"  - CatBoost MAE: {val_mae_cb:.2f}")
 
-# 集成预测（加权平均）
-ensemble_weight_xgb = 0.6  # XGBoost权重
-ensemble_weight_lgb = 0.2  # LightGBM权重
-ensemble_weight_cb = 0.2   # CatBoost权重
+# 动态计算集成权重（基于验证集MAE）
+print("\n计算动态集成权重（基于验证集MAE）...")
+epsilon = 1e-6  # 防止除零
+
+# 计算每个模型的逆MAE权重
+inverse_mae_xgb = 1.0 / (val_mae + epsilon)
+inverse_mae_lgb = 1.0 / (val_mae_lgb + epsilon)
+inverse_mae_cb = 1.0 / (val_mae_cb + epsilon)
+
+# 归一化权重，使其总和为1
+total_inverse_mae = inverse_mae_xgb + inverse_mae_lgb + inverse_mae_cb
+ensemble_weight_xgb = inverse_mae_xgb / total_inverse_mae
+ensemble_weight_lgb = inverse_mae_lgb / total_inverse_mae
+ensemble_weight_cb = inverse_mae_cb / total_inverse_mae
+
+print(f"\n动态权重分配:")
+print(f"  - XGBoost: {ensemble_weight_xgb:.4f} (MAE: {val_mae:.2f})")
+print(f"  - LightGBM: {ensemble_weight_lgb:.4f} (MAE: {val_mae_lgb:.2f})")
+print(f"  - CatBoost: {ensemble_weight_cb:.4f} (MAE: {val_mae_cb:.2f})")
+print(f"  - 权重总和: {ensemble_weight_xgb + ensemble_weight_lgb + ensemble_weight_cb:.4f}")
+
+# 集成预测（使用动态权重）
 y_val_pred_ensemble = (y_val_pred * ensemble_weight_xgb) + \
                       (y_val_pred_lgb * ensemble_weight_lgb) + \
                       (y_val_pred_cb * ensemble_weight_cb)
 val_mae_ensemble = mean_absolute_error(y_val_orig, y_val_pred_ensemble)
 
-print("\n模型性能对比:")
-print(f"  - XGBoost MAE: {val_mae:.2f}")
-print(f"  - LightGBM MAE: {val_mae_lgb:.2f}")
-print(f"  - CatBoost MAE: {val_mae_cb:.2f}")
-print(f"  - 集成模型 MAE: {val_mae_ensemble:.2f}")
+print(f"\n  - 集成模型 MAE: {val_mae_ensemble:.2f}")
 
+# 计算改进幅度
+best_single_mae = min(val_mae, val_mae_lgb, val_mae_cb)
+improvement_vs_best = ((best_single_mae - val_mae_ensemble) / best_single_mae) * 100
 improvement_xgb = ((val_mae - val_mae_ensemble) / val_mae) * 100
+
 print(f"\n  集成模型相对XGBoost提升: {improvement_xgb:.2f}%")
+print(f"  集成模型相对最佳单模型提升: {improvement_vs_best:.2f}%")
 
 # ============================================================================
 # 9. 特征重要性
@@ -524,7 +579,10 @@ test_sale_ids = test_df['SaleID'].copy()
 
 # 测试数据预处理（与训练数据相同的处理流程）
 print("\n测试数据预处理...")
-X_test = test_df.drop(['SaleID'], axis=1)  # 去掉SaleID
+
+# 移除与训练集相同的无用特征
+test_features_to_drop = ['SaleID'] + uninformative_features
+X_test = test_df.drop([col for col in test_features_to_drop if col in test_df.columns], axis=1)
 
 print(f"测试集特征数量: {X_test.shape[1]}")
 print(f"测试集样本数量: {X_test.shape[0]}")
@@ -685,14 +743,14 @@ xgb_final = xgb.train(
     params,
     dtrain_full,
     num_boost_round=best_iteration,
-    verbose_eval=100
+    verbose_eval=VERBOSE_EVAL
 )
 
 # 11.2 重新训练LightGBM
 print("\n11.2 重新训练LightGBM...")
 lgb_final = lgb.LGBMRegressor(**lgb_params)
 # 使用最佳迭代次数
-lgb_final.n_estimators = lgb_model.best_iteration_ if lgb_model.best_iteration_ else 10000
+lgb_final.n_estimators = lgb_model.best_iteration_ if lgb_model.best_iteration_ else MAX_BOOST_ROUNDS
 lgb_final.fit(X, y_log)
 
 # 11.3 重新训练CatBoost
@@ -768,11 +826,12 @@ print("\n" + "=" * 80)
 print("完成!")
 print("=" * 80)
 print(f"\n模型总结:")
-print(f"  - XGBoost验证集MAE: {val_mae:.2f}")
-print(f"  - LightGBM验证集MAE: {val_mae_lgb:.2f}")
-print(f"  - CatBoost验证集MAE: {val_mae_cb:.2f}")
+print(f"  - XGBoost验证集MAE: {val_mae:.2f} (权重: {ensemble_weight_xgb:.4f})")
+print(f"  - LightGBM验证集MAE: {val_mae_lgb:.2f} (权重: {ensemble_weight_lgb:.4f})")
+print(f"  - CatBoost验证集MAE: {val_mae_cb:.2f} (权重: {ensemble_weight_cb:.4f})")
 print(f"  - 集成模型验证集MAE: {val_mae_ensemble:.2f}")
-print(f"  - 最佳XGBoost迭代次数: {best_iteration}")
+print(f"  - 相对最佳单模型改进: {improvement_vs_best:.2f}%")
+print(f"\n  - 最佳XGBoost迭代次数: {best_iteration}")
 print(f"  - 最佳LightGBM迭代次数: {lgb_model.best_iteration_}")
 print(f"  - 最佳CatBoost迭代次数: {cb_model.get_best_iteration()}")
 print(f"  - 测试集预测数量: {len(result_df)}")
