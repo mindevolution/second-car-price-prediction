@@ -3,16 +3,84 @@ import numpy as np
 import xgboost as xgb
 import lightgbm as lgb
 import catboost as cb
-from sklearn.model_selection import train_test_split
+import optuna
+from sklearn.model_selection import train_test_split, KFold
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import StandardScaler
 import warnings
 warnings.filterwarnings('ignore')
+optuna.logging.set_verbosity(optuna.logging.WARNING)  # 减少Optuna输出
+
+# ============================================================================
+# 全局变量：MAE跟踪和结果保存
+# ============================================================================
+mae_tracking = {}  # 存储每个阶段的MAE
+test_predictions = {}  # 存储每个阶段的测试集预测
+
+# ============================================================================
+# 辅助函数：保存预测结果和跟踪MAE
+# ============================================================================
+def save_predictions(stage_name, test_sale_ids, predictions, val_mae=None, train_mae=None):
+    """保存预测结果到CSV并记录MAE"""
+    # 确保预测值非负且为整数
+    predictions = np.maximum(predictions, 0)
+    predictions = predictions.round().astype(int)
+    
+    # 创建结果DataFrame
+    result_df = pd.DataFrame({
+        'SaleID': test_sale_ids,
+        'price': predictions
+    })
+    
+    # 生成文件名
+    filename = f'predictions_{stage_name}.csv'
+    result_df.to_csv(filename, index=False, sep=',')
+    
+    # 保存预测结果
+    test_predictions[stage_name] = predictions.copy()
+    
+    # 记录MAE
+    if val_mae is not None:
+        mae_tracking[stage_name] = {
+            'val_mae': val_mae,
+            'train_mae': train_mae,
+            'filename': filename
+        }
+        print(f"  ✓ 验证集MAE: {val_mae:.2f}")
+        if train_mae is not None:
+            print(f"  ✓ 训练集MAE: {train_mae:.2f}")
+    
+    print(f"  ✓ 预测结果已保存到: {filename}")
+    return filename
+
+def print_mae_summary():
+    """打印所有阶段的MAE总结"""
+    print("\n" + "=" * 80)
+    print("MAE跟踪总结")
+    print("=" * 80)
+    print(f"{'阶段':<30} {'验证集MAE':<15} {'训练集MAE':<15} {'文件':<30}")
+    print("-" * 80)
+    for stage, metrics in mae_tracking.items():
+        val_mae = metrics.get('val_mae', 'N/A')
+        train_mae = metrics.get('train_mae', 'N/A')
+        filename = metrics.get('filename', 'N/A')
+        if isinstance(val_mae, float):
+            val_str = f"{val_mae:.2f}"
+        else:
+            val_str = str(val_mae)
+        if isinstance(train_mae, float):
+            train_str = f"{train_mae:.2f}"
+        else:
+            train_str = str(train_mae)
+        print(f"{stage:<30} {val_str:<15} {train_str:<15} {filename:<30}")
+    print("=" * 80)
 
 # ============================================================================
 # 模型参数配置
 # ============================================================================
 # 训练参数
-MAX_BOOST_ROUNDS = 5000        # 最大训练轮数（适用于所有模型）
+MAX_BOOST_ROUNDS = 10000        # 最大训练轮数（适用于所有模型）
 EARLY_STOPPING_ROUNDS = 250     # 早停轮数
 TRAIN_SIZE = 127500             # 训练集大小
 VAL_SIZE = 22500                # 验证集大小
@@ -241,6 +309,47 @@ if 'model' in X.columns:
     
     print(f"  ✓ 创建车型统计特征: model_price_mean, model_count")
 
+# 2.5.2.1 目标编码（Target Encoding）用于高基数分类特征
+print("\n2.5.2.1 目标编码（Target Encoding）...")
+# 使用K折交叉验证进行目标编码，避免数据泄漏
+if ('brand' in X.columns or 'model' in X.columns) and len(y) > 0:
+    # 创建临时DataFrame用于目标编码
+    X_temp = X.copy()
+    X_temp['price'] = y.values
+    
+    # 创建目标编码特征
+    kf = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    global_mean = y.mean()
+    smoothing = 10  # 平滑因子
+    
+    # Brand目标编码
+    if 'brand' in X.columns:
+        X['brand_target_encoded'] = 0.0
+        for train_idx, val_idx in kf.split(X):
+            # 在训练折上计算均值
+            brand_mean = X_temp.iloc[train_idx].groupby('brand')['price'].mean()
+            # 应用到验证折
+            X.loc[X.index[val_idx], 'brand_target_encoded'] = X.iloc[val_idx]['brand'].map(brand_mean)
+            # 填充未见过的品牌
+            X.loc[X.index[val_idx], 'brand_target_encoded'].fillna(global_mean, inplace=True)
+        # 添加平滑（使用全局均值）
+        X['brand_target_encoded'] = (X['brand_target_encoded'] * smoothing + global_mean) / (smoothing + 1)
+        print(f"  ✓ 创建brand目标编码特征")
+    
+    # Model目标编码
+    if 'model' in X.columns:
+        X['model_target_encoded'] = 0.0
+        for train_idx, val_idx in kf.split(X):
+            # 在训练折上计算均值
+            model_mean = X_temp.iloc[train_idx].groupby('model')['price'].mean()
+            # 应用到验证折
+            X.loc[X.index[val_idx], 'model_target_encoded'] = X.iloc[val_idx]['model'].map(model_mean)
+            # 填充未见过的车型
+            X.loc[X.index[val_idx], 'model_target_encoded'].fillna(global_mean, inplace=True)
+        # 添加平滑
+        X['model_target_encoded'] = (X['model_target_encoded'] * smoothing + global_mean) / (smoothing + 1)
+        print(f"  ✓ 创建model目标编码特征")
+
 # 2.5.3 基础交互特征
 print("\n2.5.3 基础交互特征...")
 # 创建功率密度特征（功率/里程）
@@ -360,58 +469,180 @@ print(f"训练集/验证集比例: {X_train.shape[0]/X_val.shape[0]:.2f}:1")
 print(f"总数据量: {X_train.shape[0] + X_val.shape[0]}")
 
 # ============================================================================
-# 5. 训练XGBoost模型（带验证集监控）
+# 5. Optuna超参数优化
 # ============================================================================
-print("\n5. 训练XGBoost模型...")
+print("\n5. Optuna超参数优化...")
 print("=" * 80)
 
-# XGBoost参数设置
-xgb_params = {
-    'objective': 'reg:squarederror',  # 回归任务
-    'max_depth': 10,                   # 树的最大深度
-    'learning_rate': 0.2,             # 学习率
-    'n_estimators': 1000,             # 树的数量
-    'subsample': 0.8,                 # 每棵树使用的样本比例
-    'colsample_bytree': 0.8,          # 每棵树使用的特征比例
-    'min_child_weight': 3,             # 叶子节点最小权重
-    'gamma': 0,                        # 最小损失减少
-    'reg_alpha': 0.1,                 # L1正则化
-    'reg_lambda': 1,                  # L2正则化
-    'random_state': 42,
-    'n_jobs': -1,                     # 使用所有CPU核心
-    'verbosity': 1                    # 显示训练过程
-}
-
-# 使用XGBoost的DMatrix格式（更适合显示评估指标）
-print("开始训练（显示验证集MAE）...")
+# 5.1 XGBoost超参数优化
+print("\n5.1 XGBoost超参数优化...")
 print("-" * 80)
 
-# 创建DMatrix（使用对数变换后的目标变量）
+# 创建DMatrix（用于Optuna优化）
 dtrain = xgb.DMatrix(X_train, label=y_train_log)
 dval = xgb.DMatrix(X_val, label=y_val_log)
 
-# 设置优化后的参数（针对降低MAE到490以内）
-# 优化策略：
-# 1. 精细调整学习率和深度
-# 2. 优化采样比例
-# 3. 平衡正则化强度
-# 4. 增加迭代次数配合低学习率
+def objective_xgb(trial):
+    """XGBoost超参数优化目标函数"""
+    params = {
+        'objective': 'reg:absoluteerror',
+        'max_depth': trial.suggest_int('max_depth', 6, 12),
+        'learning_rate': trial.suggest_float('learning_rate', 0.02, 0.05),
+        'subsample': trial.suggest_float('subsample', 0.8, 0.9),
+        'colsample_bytree': trial.suggest_float('colsample_bytree', 0.8, 0.9),
+        'min_child_weight': trial.suggest_int('min_child_weight', 3, 10),
+        'gamma': 0.1,
+        'reg_alpha': 0.1,
+        'reg_lambda': 2,
+        'random_state': RANDOM_STATE,
+        'eval_metric': 'mae',
+        'tree_method': 'hist',
+        'max_bin': 512
+    }
+    
+    model = xgb.train(
+        params,
+        dtrain,
+        num_boost_round=2000,
+        evals=[(dval, 'val')],
+        early_stopping_rounds=100,
+        verbose_eval=False
+    )
+    
+    y_pred_log = model.predict(dval)
+    y_pred = np.expm1(y_pred_log)
+    mae = mean_absolute_error(y_val_orig, y_pred)
+    return mae
+
+print("开始优化（20次试验）...")
+study_xgb = optuna.create_study(direction='minimize', study_name='xgb_tuning')
+study_xgb.optimize(objective_xgb, n_trials=20, show_progress_bar=True)
+
+best_xgb_params = study_xgb.best_params
+best_xgb_mae = study_xgb.best_value
+print(f"\n最佳XGBoost参数: {best_xgb_params}")
+print(f"最佳XGBoost MAE: {best_xgb_mae:.2f}")
+
+# 5.2 LightGBM超参数优化
+print("\n5.2 LightGBM超参数优化...")
+print("-" * 80)
+
+def objective_lgb(trial):
+    """LightGBM超参数优化目标函数"""
+    params = {
+        'objective': 'mae',
+        'metric': 'mae',
+        'n_estimators': 2000,
+        'learning_rate': trial.suggest_float('learning_rate', 0.02, 0.05),
+        'num_leaves': trial.suggest_int('num_leaves', 25, 50),
+        'max_depth': -1,
+        'subsample': 0.9,
+        'colsample_bytree': 0.9,
+        'min_child_samples': trial.suggest_int('min_child_samples', 10, 30),
+        'random_state': RANDOM_STATE,
+        'n_jobs': -1,
+        'verbose': -1
+    }
+    
+    model = lgb.LGBMRegressor(**params)
+    model.fit(
+        X_train, y_train_log,
+        eval_set=[(X_val, y_val_log)],
+        eval_metric='mae',
+        callbacks=[lgb.early_stopping(100, verbose=False)]
+    )
+    
+    y_pred_log = model.predict(X_val)
+    y_pred = np.expm1(y_pred_log)
+    mae = mean_absolute_error(y_val_orig, y_pred)
+    return mae
+
+print("开始优化（15次试验）...")
+study_lgb = optuna.create_study(direction='minimize', study_name='lgb_tuning')
+study_lgb.optimize(objective_lgb, n_trials=15, show_progress_bar=True)
+
+best_lgb_params = study_lgb.best_params
+best_lgb_mae = study_lgb.best_value
+print(f"\n最佳LightGBM参数: {best_lgb_params}")
+print(f"最佳LightGBM MAE: {best_lgb_mae:.2f}")
+
+# 5.3 CatBoost超参数优化
+print("\n5.3 CatBoost超参数优化...")
+print("-" * 80)
+
+def objective_cb(trial):
+    """CatBoost超参数优化目标函数"""
+    params = {
+        'loss_function': 'MAE',
+        'eval_metric': 'MAE',
+        'iterations': 2000,
+        'learning_rate': trial.suggest_float('learning_rate', 0.02, 0.05),
+        'depth': trial.suggest_int('depth', 8, 12),
+        'l2_leaf_reg': trial.suggest_int('l2_leaf_reg', 1, 7),
+        'random_seed': RANDOM_STATE,
+        'verbose': False,
+        'early_stopping_rounds': 100,
+        'task_type': 'CPU'
+    }
+    
+    model = cb.CatBoostRegressor(**params)
+    model.fit(
+        X_train, y_train_log,
+        eval_set=[(X_val, y_val_log)],
+        verbose=False
+    )
+    
+    y_pred_log = model.predict(X_val)
+    y_pred = np.expm1(y_pred_log)
+    mae = mean_absolute_error(y_val_orig, y_pred)
+    return mae
+
+print("开始优化（15次试验）...")
+study_cb = optuna.create_study(direction='minimize', study_name='cb_tuning')
+study_cb.optimize(objective_cb, n_trials=15, show_progress_bar=True)
+
+best_cb_params = study_cb.best_params
+best_cb_mae = study_cb.best_value
+print(f"\n最佳CatBoost参数: {best_cb_params}")
+print(f"最佳CatBoost MAE: {best_cb_mae:.2f}")
+
+print("\n" + "=" * 80)
+print("超参数优化完成!")
+print("=" * 80)
+print(f"  - XGBoost最佳MAE: {best_xgb_mae:.2f}")
+print(f"  - LightGBM最佳MAE: {best_lgb_mae:.2f}")
+print(f"  - CatBoost最佳MAE: {best_cb_mae:.2f}")
+print("=" * 80)
+
+# ============================================================================
+# 6. 训练XGBoost模型（使用最佳参数）
+# ============================================================================
+print("\n6. 训练XGBoost模型（使用最佳参数）...")
+print("=" * 80)
+
+# 使用XGBoost的DMatrix格式（更适合显示评估指标）
+print("开始训练（使用Optuna优化的最佳参数）...")
+print("-" * 80)
+
+# 使用Optuna找到的最佳参数
 params = {
-    'objective': 'reg:absoluteerror',  # 直接优化MAE
-    'max_depth': 8,                    # 稍微增加深度（从6到7），提高模型容量
-    'learning_rate': 0.03,             # 降低学习率（从0.06到0.04），更精细学习
-    'subsample': 0.9,                 # 提高采样比例（从0.7到0.85），使用更多数据
-    'colsample_bytree': 0.9,           # 保持特征采样比例
-    'colsample_bylevel': 0.9,          # 每层特征采样
-    'min_child_weight': 5,              # 降低最小权重（从10到8），允许更细粒度分割
-    'gamma': 0.1,                      # 降低gamma（从0.3到0.2），允许更多分割
-    'reg_alpha': 0.1,                  # 降低L1正则化（从0.5到0.3），减少过度约束
-    'reg_lambda': 2,                   # 降低L2正则化（从5到3），平衡正则化
+    'objective': 'reg:absoluteerror',
+    'max_depth': best_xgb_params['max_depth'],
+    'learning_rate': best_xgb_params['learning_rate'],
+    'subsample': best_xgb_params['subsample'],
+    'colsample_bytree': best_xgb_params['colsample_bytree'],
+    'min_child_weight': best_xgb_params['min_child_weight'],
+    'colsample_bylevel': 0.9,
+    'gamma': 0.1,
+    'reg_alpha': 0.1,
+    'reg_lambda': 2,
     'random_state': RANDOM_STATE,
-    'eval_metric': 'mae',              # 使用MAE作为评估指标
-    'tree_method': 'hist',             # 使用hist方法，更快
-    'max_bin': 512                     # 保持bin数量
+    'eval_metric': 'mae',
+    'tree_method': 'hist',
+    'max_bin': 512
 }
+
+print(f"使用参数: {params}")
 
 # 训练模型，显示验证集MAE
 # 由于学习率降低，需要更多迭代次数
@@ -444,9 +675,9 @@ if evals_result:
             print(f"    Iteration {i*50}: {val_maes[i]:.2f}")
 
 # ============================================================================
-# 6. 模型评估
+# 7. 模型评估
 # ============================================================================
-print("\n6. 模型评估...")
+print("\n7. 模型评估...")
 print("=" * 80)
 
 # 6.1 训练集评估（需要将预测值转换回原始尺度）
@@ -473,6 +704,13 @@ print(f"  平均绝对误差 (MAE): {val_mae:.2f}")
 print(f"  均方根误差 (RMSE): {val_rmse:.2f}")
 print(f"  决定系数 (R²): {val_r2:.4f}")
 
+# 记录初始XGBoost的MAE
+mae_tracking['00_xgboost_initial'] = {
+    'val_mae': val_mae,
+    'train_mae': train_mae,
+    'filename': 'N/A (validation only)'
+}
+
 # 5.3 预测统计
 print("\n预测价格统计（验证集）:")
 print(f"  最小值: {y_val_pred.min():.2f}")
@@ -487,13 +725,13 @@ print(f"  均值: {y_val_orig.mean():.2f}")
 print(f"  中位数: {np.median(y_val_orig):.2f}")
 
 # ============================================================================
-# 7. 特征重要性分析与特征选择
+# 8. 特征重要性分析与特征选择
 # ============================================================================
-print("\n7. 特征重要性分析与特征选择...")
+print("\n8. 特征重要性分析与特征选择...")
 print("=" * 80)
 
-# 7.1 获取特征重要性
-print("\n7.1 特征重要性分析...")
+# 8.1 获取特征重要性
+print("\n8.1 特征重要性分析...")
 importance_dict = xgb_model.get_score(importance_type='weight')
 all_features = X.columns.tolist()
 feature_importance = pd.DataFrame({
@@ -507,8 +745,8 @@ print(feature_importance.head(20).to_string(index=False))
 print(f"\nBottom 10 特征:")
 print(feature_importance.tail(10).to_string(index=False))
 
-# 7.2 特征选择策略
-print("\n7.2 特征选择...")
+# 8.2 特征选择策略
+print("\n8.2 特征选择...")
 # 计算重要性阈值（移除底部15%的特征）
 importance_threshold_percentile = 15  # 移除底部15%
 n_features_to_remove = int(len(all_features) * (importance_threshold_percentile / 100))
@@ -523,8 +761,8 @@ print(f"  保留特征数: {len(selected_features)} ({len(selected_features)/len
 print(f"  移除特征数: {len(removed_features)} ({len(removed_features)/len(all_features)*100:.1f}%)")
 print(f"\n移除的特征: {removed_features[:10]}{'...' if len(removed_features) > 10 else ''}")
 
-# 7.3 使用选择的特征重新训练
-print("\n7.3 使用选择的特征重新训练XGBoost...")
+# 8.3 使用选择的特征重新训练
+print("\n8.3 使用选择的特征重新训练XGBoost...")
 X_train_selected = X_train[selected_features]
 X_val_selected = X_val[selected_features]
 
@@ -556,7 +794,14 @@ print(f"  选择后模型 - 特征数: {len(selected_features)}, MAE: {val_mae_s
 mae_improvement = ((val_mae - val_mae_selected) / val_mae) * 100
 print(f"  MAE改进: {mae_improvement:.2f}%")
 
-# 7.4 选择更好的模型
+# 记录特征选择后的MAE
+mae_tracking['00_xgboost_after_feature_selection'] = {
+    'val_mae': val_mae_selected,
+    'train_mae': 'N/A',
+    'filename': 'N/A (validation only)'
+}
+
+# 8.4 选择更好的模型
 if val_mae_selected < val_mae:
     print(f"\n✅ 特征选择后模型更优，使用选择的特征集")
     # 更新为选择后的特征和模型
@@ -579,27 +824,30 @@ else:
 print(f"\n最终使用特征数: {len(selected_features)}")
 
 # ============================================================================
-# 8. 模型集成（XGBoost + LightGBM + CatBoost）
+# 9. 模型集成（XGBoost + LightGBM + CatBoost）
 # ============================================================================
-print("\n8. 模型集成 (XGBoost + LightGBM + CatBoost)...")
+print("\n9. 模型集成 (XGBoost + LightGBM + CatBoost)...")
 print("=" * 80)
 print(f"使用特征数: {len(selected_features)}")
 
-# 8.1 训练LightGBM模型
-print("\n8.1 训练LightGBM模型...")
+# 9.1 训练LightGBM模型（使用最佳参数）
+print("\n9.1 训练LightGBM模型（使用最佳参数）...")
 lgb_params = {
     'objective': 'mae',
     'metric': 'mae',
     'n_estimators': MAX_BOOST_ROUNDS,
-    'learning_rate': 0.03,
-    'num_leaves': 31,
+    'learning_rate': best_lgb_params['learning_rate'],
+    'num_leaves': best_lgb_params['num_leaves'],
     'max_depth': -1,
     'subsample': 0.9,
     'colsample_bytree': 0.9,
+    'min_child_samples': best_lgb_params['min_child_samples'],
     'random_state': RANDOM_STATE,
     'n_jobs': -1,
     'verbose': -1
 }
+
+print(f"使用参数: learning_rate={best_lgb_params['learning_rate']}, num_leaves={best_lgb_params['num_leaves']}, min_child_samples={best_lgb_params['min_child_samples']}")
 
 lgb_model = lgb.LGBMRegressor(**lgb_params)
 lgb_model.fit(
@@ -609,19 +857,22 @@ lgb_model.fit(
     callbacks=[lgb.early_stopping(EARLY_STOPPING_ROUNDS, verbose=True)]
 )
 
-# 8.2 训练CatBoost模型
-print("\n8.2 训练CatBoost模型...")
+# 9.2 训练CatBoost模型（使用最佳参数）
+print("\n9.2 训练CatBoost模型（使用最佳参数）...")
 cb_params = {
     'loss_function': 'MAE',
     'eval_metric': 'MAE',
     'iterations': MAX_BOOST_ROUNDS,
-    'learning_rate': 0.03,
-    'depth': 10,
+    'learning_rate': best_cb_params['learning_rate'],
+    'depth': best_cb_params['depth'],
+    'l2_leaf_reg': best_cb_params['l2_leaf_reg'],
     'random_seed': RANDOM_STATE,
     'verbose': VERBOSE_EVAL,
     'early_stopping_rounds': EARLY_STOPPING_ROUNDS,
     'task_type': 'CPU'
 }
+
+print(f"使用参数: learning_rate={best_cb_params['learning_rate']}, depth={best_cb_params['depth']}, l2_leaf_reg={best_cb_params['l2_leaf_reg']}")
 
 cb_model = cb.CatBoostRegressor(**cb_params)
 cb_model.fit(
@@ -629,8 +880,8 @@ cb_model.fit(
     eval_set=[(X_val, y_val_log)],
 )
 
-# 8.3 集成模型评估
-print("\n8.3 集成模型评估...")
+# 9.3 集成模型评估
+print("\n9.3 集成模型评估...")
 # 获取LightGBM预测
 y_val_pred_lgb_log = lgb_model.predict(X_val)
 y_val_pred_lgb = np.expm1(y_val_pred_lgb_log)
@@ -683,6 +934,39 @@ improvement_xgb = ((val_mae - val_mae_ensemble) / val_mae) * 100
 print(f"\n  集成模型相对XGBoost提升: {improvement_xgb:.2f}%")
 print(f"  集成模型相对最佳单模型提升: {improvement_vs_best:.2f}%")
 
+# 9.4 Stacking集成（元模型）
+print("\n9.4 Stacking集成（元模型）...")
+print("-" * 80)
+
+# 使用验证集上的预测作为元特征
+meta_features_val = np.column_stack([
+    y_val_pred,
+    y_val_pred_lgb,
+    y_val_pred_cb
+])
+
+# 训练元模型（Ridge回归）
+meta_model = Ridge(alpha=1.0, random_state=RANDOM_STATE)
+meta_model.fit(meta_features_val, y_val_orig)
+
+# 在验证集上评估Stacking
+y_val_pred_stacking = meta_model.predict(meta_features_val)
+y_val_pred_stacking = np.maximum(y_val_pred_stacking, 0)  # 确保非负
+val_mae_stacking = mean_absolute_error(y_val_orig, y_val_pred_stacking)
+
+print(f"\nStacking模型性能:")
+print(f"  - Stacking验证集MAE: {val_mae_stacking:.2f}")
+print(f"  - 相对加权集成改进: {((val_mae_ensemble - val_mae_stacking) / val_mae_ensemble * 100):.2f}%")
+
+# 选择更好的集成方法
+if val_mae_stacking < val_mae_ensemble:
+    print(f"\n✅ Stacking模型更优，将使用Stacking进行最终预测")
+    use_stacking = True
+    final_ensemble_mae = val_mae_stacking
+else:
+    print(f"\n✅ 加权集成更优，将使用加权集成进行最终预测")
+    use_stacking = False
+    final_ensemble_mae = val_mae_ensemble
 
 # ============================================================================
 # 10. 读取测试数据并进行预测
@@ -784,6 +1068,30 @@ if 'model' in X_test.columns:
     X_test['model_price_mean'].fillna(train_df['price'].mean(), inplace=True)
     X_test['model_count'].fillna(0, inplace=True)
     print("    ✓ 车型统计特征")
+
+# 目标编码（使用训练集的编码值）
+print("  目标编码（使用训练集编码）...")
+if 'brand' in X_test.columns and 'brand_target_encoded' in X.columns:
+    try:
+        # 使用训练集的brand目标编码映射
+        brand_target_map = X.groupby('brand')['brand_target_encoded'].first().to_dict()
+        X_test['brand_target_encoded'] = X_test['brand'].map(brand_target_map)
+        # 填充未见过的品牌（使用训练集的全局均值）
+        X_test['brand_target_encoded'].fillna(X['brand_target_encoded'].mean(), inplace=True)
+        print("    ✓ brand目标编码")
+    except Exception as e:
+        print(f"    ⚠ brand目标编码失败: {e}")
+
+if 'model' in X_test.columns and 'model_target_encoded' in X.columns:
+    try:
+        # 使用训练集的model目标编码映射
+        model_target_map = X.groupby('model')['model_target_encoded'].first().to_dict()
+        X_test['model_target_encoded'] = X_test['model'].map(model_target_map)
+        # 填充未见过的车型
+        X_test['model_target_encoded'].fillna(X['model_target_encoded'].mean(), inplace=True)
+        print("    ✓ model目标编码")
+    except Exception as e:
+        print(f"    ⚠ model目标编码失败: {e}")
 
 # 基础交互特征
 print("  基础交互特征...")
@@ -961,28 +1269,78 @@ print("生成CatBoost预测...")
 y_test_pred_cb_log = cb_final.predict(X_test)
 y_test_pred_cb = np.expm1(y_test_pred_cb_log)
 
-# 12.4 集成预测
-print("生成集成预测...")
-y_test_pred = (y_test_pred_xgb * ensemble_weight_xgb) + \
-              (y_test_pred_lgb * ensemble_weight_lgb) + \
-              (y_test_pred_cb * ensemble_weight_cb)
+# 12.4 保存各模型单独预测结果
+print("\n12.4 保存各模型预测结果...")
+print("-" * 80)
 
-# 确保预测值非负
-y_test_pred = np.maximum(y_test_pred, 0)
+# Stage 1: XGBoost单独预测
+save_predictions('01_xgboost_only', test_sale_ids, y_test_pred_xgb, 
+                 val_mae=val_mae, train_mae=train_mae)
 
-print(f"\n预测价格统计:")
+# Stage 2: LightGBM单独预测
+save_predictions('02_lightgbm_only', test_sale_ids, y_test_pred_lgb, 
+                 val_mae=val_mae_lgb)
+
+# Stage 3: CatBoost单独预测
+save_predictions('03_catboost_only', test_sale_ids, y_test_pred_cb, 
+                 val_mae=val_mae_cb)
+
+# 12.5 加权集成预测
+print("\n12.5 生成加权集成预测...")
+y_test_pred_weighted = (y_test_pred_xgb * ensemble_weight_xgb) + \
+                       (y_test_pred_lgb * ensemble_weight_lgb) + \
+                       (y_test_pred_cb * ensemble_weight_cb)
+y_test_pred_weighted = np.maximum(y_test_pred_weighted, 0)
+
+# Stage 4: 加权集成预测
+save_predictions('04_weighted_ensemble', test_sale_ids, y_test_pred_weighted, 
+                 val_mae=val_mae_ensemble)
+
+# 12.6 Stacking集成预测
+print("\n12.6 生成Stacking集成预测...")
+# 使用测试集上的预测作为元特征
+meta_features_test = np.column_stack([
+    y_test_pred_xgb,
+    y_test_pred_lgb,
+    y_test_pred_cb
+])
+y_test_pred_stacking = meta_model.predict(meta_features_test)
+y_test_pred_stacking = np.maximum(y_test_pred_stacking, 0)
+
+# Stage 5: Stacking集成预测
+save_predictions('05_stacking_ensemble', test_sale_ids, y_test_pred_stacking, 
+                 val_mae=val_mae_stacking)
+
+# 12.7 选择最佳预测（Stacking或加权集成）
+print("\n12.7 选择最佳预测方法...")
+if use_stacking:
+    y_test_pred = y_test_pred_stacking
+    final_method = "Stacking"
+    final_mae = val_mae_stacking
+else:
+    y_test_pred = y_test_pred_weighted
+    final_method = "加权集成"
+    final_mae = val_mae_ensemble
+
+print(f"  使用最佳方法: {final_method} (验证集MAE: {final_mae:.2f})")
+
+# Stage 6: 最终预测（最佳方法）
+save_predictions('06_final_best', test_sale_ids, y_test_pred, 
+                 val_mae=final_mae)
+
+print(f"\n预测价格统计（最终）:")
 print(f"  最小值: {y_test_pred.min():.2f}")
 print(f"  最大值: {y_test_pred.max():.2f}")
 print(f"  均值: {y_test_pred.mean():.2f}")
 print(f"  中位数: {np.median(y_test_pred):.2f}")
 
 # ============================================================================
-# 13. 生成预测结果并保存
+# 13. 生成预测结果并保存（主文件）
 # ============================================================================
-print("\n13. 保存预测结果...")
+print("\n13. 保存最终预测结果（主文件）...")
 print("=" * 80)
 
-# 创建结果DataFrame
+# 创建结果DataFrame（与原始格式保持一致）
 result_df = pd.DataFrame({
     'SaleID': test_sale_ids,
     'price': y_test_pred
@@ -991,15 +1349,18 @@ result_df = pd.DataFrame({
 # 将价格四舍五入为整数
 result_df['price'] = result_df['price'].round().astype(int)
 
-# 保存到CSV文件
+# 保存到CSV文件（主文件，保持向后兼容）
 output_file = 'xgboost_predictions.csv'
 result_df.to_csv(output_file, index=False, sep=',')
-print(f"预测结果已保存到: {output_file}")
+print(f"最终预测结果已保存到: {output_file}")
 print(f"结果形状: {result_df.shape}")
 print(f"\n前10行结果:")
 print(result_df.head(10))
 print(f"\n最后5行结果:")
 print(result_df.tail(5))
+
+# 打印MAE跟踪总结
+print_mae_summary()
 
 print("\n" + "=" * 80)
 print("完成!")
@@ -1008,10 +1369,16 @@ print(f"\n模型总结:")
 print(f"  - XGBoost验证集MAE: {val_mae:.2f} (权重: {ensemble_weight_xgb:.4f})")
 print(f"  - LightGBM验证集MAE: {val_mae_lgb:.2f} (权重: {ensemble_weight_lgb:.4f})")
 print(f"  - CatBoost验证集MAE: {val_mae_cb:.2f} (权重: {ensemble_weight_cb:.4f})")
-print(f"  - 集成模型验证集MAE: {val_mae_ensemble:.2f}")
+print(f"  - 加权集成验证集MAE: {val_mae_ensemble:.2f}")
+print(f"  - Stacking验证集MAE: {val_mae_stacking:.2f}")
+print(f"  - 最终方法: {final_method} (验证集MAE: {final_mae:.2f})")
 print(f"  - 相对最佳单模型改进: {improvement_vs_best:.2f}%")
 print(f"\n  - 最佳XGBoost迭代次数: {best_iteration}")
 print(f"  - 最佳LightGBM迭代次数: {lgb_model.best_iteration_}")
 print(f"  - 最佳CatBoost迭代次数: {cb_model.get_best_iteration()}")
 print(f"  - 测试集预测数量: {len(result_df)}")
+print(f"\n生成的文件:")
+print(f"  - 主文件: xgboost_predictions.csv")
+for stage, metrics in mae_tracking.items():
+    print(f"  - {stage}: {metrics.get('filename', 'N/A')}")
 print("=" * 80)
