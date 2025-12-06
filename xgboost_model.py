@@ -82,8 +82,8 @@ def print_mae_summary():
 # 训练参数
 MAX_BOOST_ROUNDS = 10000        # 最大训练轮数（适用于所有模型）
 EARLY_STOPPING_ROUNDS = 250     # 早停轮数
-TRAIN_SIZE = 127500             # 训练集大小
-VAL_SIZE = 22500                # 验证集大小
+TRAIN_SIZE = 135000             # 训练集大小
+VAL_SIZE = 15000                # 验证集大小
 RANDOM_STATE = 42               # 随机种子
 
 # 模型权重配置
